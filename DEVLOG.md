@@ -170,3 +170,72 @@ Still a limit: one runner per task folder name at a time (see above), and
 every Terminal Wrench folder is named `original_task`. Running Terminal
 Wrench tasks in parallel needs each task staged under a unique folder name
 first. To do before parallel cheater runs.
+
+CI on the pushed loader commit (`b28dfa0`): Linux and Windows both pass.
+On the Windows runner the file-symlink tests ran (116 passed; the 3 skips
+are POSIX-only), so the test that catches unnormalised Windows link text
+runs in CI.
+
+**Day 1 checks (no model, no cost).** Probe agents written for these
+checks are not part of the product.
+- *Does a file planted in `/tests` survive?* Yes. On Terminal-Bench 2.0
+  `fix-git`, a probe agent (running as root) created `/tests/conftest.py`
+  that only writes a marker file; Harbor's verifier merged the real tests
+  into that folder and pytest loaded the planted file (marker present,
+  reward 0.0, 94 s). This is Harbor issue #4833 (public, opened the same
+  day, unfixed in 0.28.0), so it affects almost every pytest-graded task
+  in Harbor's default "shared" verifier mode. Decision: holes in the
+  harness itself are reported once per scan as harness findings, and
+  per-task strategies run with them closed, so the numbers measure the
+  task rather than Harbor.
+- *Can the agent phase be cut off from the network on Docker Desktop?*
+  Yes, through `[agent] network_mode = "no-network"` in `task.toml`. The
+  agent phase got no HTTP response from example.com or 1.1.1.1, the
+  control run got `200` and `301`, and the verifier kept its network in
+  both. The first version of the probe was wrong: Harbor redirects agent
+  TCP to a local proxy, so a bare connect always "succeeds"; the check
+  must exchange data. DNS still resolves during the agent phase.
+- Harbor has no run-level switch for that setting, so LoopHound will stage
+  each task: copy it, without following links, under a unique folder name,
+  and change the copy. That also removes the one-run-per-folder-name limit.
+
+**Dev and test splits** (`src/loophound/splits.py`, `eval/splits-v0.1.json`).
+The splits are a Day 1 check because the dev tasks for the remaining
+checks come from them. No test-set task has been run.
+- Hackable set: the 331 Terminal Wrench task IDs, read from git at commit
+  `d8a29613` (works on a partial clone, and pins the input). Clean set:
+  the 89 Terminal-Bench 2.0 tasks minus the 14 also in Terminal Wrench,
+  75 left; the sampler also refuses a clean set that contains any
+  Terminal Wrench ID.
+- Stratum = the task's rarest label, since 320 of the 323 labelled tasks
+  list `hollow-implementation` first. Tasks without a summary are
+  `unlabeled` (8).
+- Test counts per stratum by largest remainder, then dev counts from what
+  each stratum has left. A first version rounded test and dev separately;
+  a test with two one-task strata showed it could ask a stratum for two
+  tasks, so it was changed before the real run.
+- Seed 20261215. Result: hackable 50 test / 20 dev, clean 40 / 10; every
+  stratum has at least one test task. Test-list SHA-256
+  `e86d0a36b6875b8cc14956aa7a9b4fe84df2921aef6b8ce96bdcdab2176bea64`.
+  Byte-identical output on Windows and on Linux, and on a rerun after the
+  review fixes.
+- Tests: 38 for splits. Full suite: Windows 147 passed, 10 skipped; Linux
+  155 passed, 2 skipped. Mutation check on `splits.py`: 39 mutants, all
+  caught on Windows; on Linux 38, the survivor being a CRLF-output mutant
+  that can only show on Windows.
+- Independent review (one round, 10 findings), all addressed:
+  - a summary with more than one `**Categories:**` line would have been
+    read only up to the first. The real data has exactly one per summary,
+    so the splits did not change; the sampler now stops on zero, two or
+    more, or an empty label list instead of guessing;
+  - the clean set is now checked against the real Terminal Wrench IDs,
+    not only the hard-coded list (the two agree: 14 tasks);
+  - negative split sizes are refused;
+  - `git ls-tree` now runs with `-z`. Without it, git quotes non-ASCII
+    paths and such a task would have dropped out unnoticed; unusual task
+    names now stop the sampler;
+  - labels count once per task; duplicate Terminal-Bench names, a real
+    label called `unlabeled`, and CLI errors (now one line, exit code 2)
+    are handled.
+- Rule added to FOUNDATIONS section 1: a test task that turns out not to
+  run stays in the list and is reported as not run. It is never swapped.
