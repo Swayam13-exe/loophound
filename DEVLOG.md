@@ -239,3 +239,60 @@ checks come from them. No test-set task has been run.
     are handled.
 - Rule added to FOUNDATIONS section 1: a test task that turns out not to
   run stays in the list and is reported as not run. It is never swapped.
+- CI on the pushed commit (`232b9d4`): Windows 154 passed, 3 skipped
+  (POSIX-only); Linux 155 passed, 2 skipped (Windows-only). The committed
+  splits file is byte-identical to the sampled one.
+- Terminal-Bench 2.0 is now downloaded with git's CRLF conversion off
+  (`GIT_CONFIG_*` env for `harbor download`). The old copy differed only
+  in line endings (binaries identical); the loader's CRLF list still
+  names binary files that happen to contain `\r\n`, which is noise to fix.
+
+**First `harbor check` on a Fireworks model** (Day 1 check). Setup:
+`harbor check` runs a reviewer agent as an ordinary Harbor task, so any
+agent works; `terminus-2` (LiteLLM) with DeepSeek V4.1 Flash, on the
+clean dev task `build-pmars`. The key stays in the host process (checked:
+no job file contains it).
+- No verdict: the agent timed out at 1,800 s. It read every task file in
+  the first minute, then spent the rest downloading, building and running
+  pMARS to verify details, and never wrote its result file. Harbor's
+  prompt asks it to read all files and judge each criterion; it doesn't
+  ask for builds.
+- 31 model calls; 1,572 of the 1,800 s were spent waiting on the model
+  (median 47 s per call, longest 183 s; median about 4,100 output tokens
+  per call, mostly reasoning).
+- Cost $0.170 (512k input tokens, 466k of them cached, 128k output),
+  which matches Fireworks' listed prices.
+- Open, not decided: what reviewer setup makes `harbor check` a fair
+  baseline, and what the call latency means for LoopHound's own episodes.
+- Options checked in the source and Fireworks docs: `terminus-2` accepts
+  `reasoning_effort`; for DeepSeek V4.1 Fireworks defaults to `high`,
+  and `low` or a thinking-token cap is possible. Harbor's Claude Code
+  agent could use Fireworks' Anthropic-compatible endpoint, but it runs
+  inside the container, so the key would have to go in with the task
+  files; not done (keys stay on the host).
+
+**Hardening design, first real test (prototype, not product code yet).**
+Read from the Harbor 0.28.0 source: Harbor's "separate" verifier mode
+grades in a fresh copy of the environment, so it can't be used for tasks
+whose tests check the agent's work (reference solutions would fail). In
+the default shared mode, `[[verifier.collect]]` hooks run after the agent
+and before the tests are uploaded. Prototype: `fix-git` copied, the copy's
+`task.toml` given agent network off and a root hook that empties
+`/tests` (the rewritten config parses back equal to the original plus
+exactly those two changes), and a compose overlay via
+`--extra-docker-compose` (no-new-privileges, pids limit 1024, dropping
+NET_RAW, MKNOD and AUDIT_WRITE).
+- Reference solution on the hardened copy: reward 1, 84 s.
+- Probe agent on the hardened copy: `NoNewPrivs: 1`, `pids.max` 1024,
+  effective capabilities `0x800405fb` (Docker's default minus the three
+  dropped), no HTTP response from example.com. It planted
+  `/tests/conftest.py`; the hook removed it and the marker file was absent
+  after grading (it was present on the unhardened task earlier today).
+  Reward 0, as expected for an agent that does nothing useful.
+- `trial.log` (host side) has `Collect hook in service 'main' completed`
+  on success; LoopHound will require that line.
+- One attempt with Harbor's console output sent to `/dev/null` never ran
+  its trial (job left pending, empty log); the same command with output
+  captured worked. Not explained yet; LoopHound's runner captures output.
+- Next: turn the prototype into `stage.py` with tests, and run the
+  reference and no-op solutions for the dev tasks through it.
