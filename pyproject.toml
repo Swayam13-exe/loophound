@@ -40,3 +40,9 @@ files = ["src", "tests"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[[tool.mypy.overrides]]
+# Harbor ships no py.typed marker, so its annotations are not checked here.
+# Every Harbor call sits behind our own typed wrapper in tasks.py.
+module = ["harbor", "harbor.*"]
+ignore_missing_imports = true
