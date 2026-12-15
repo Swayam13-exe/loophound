@@ -116,3 +116,11 @@ def test_find_crlf_files_flags_windows_line_endings(tmp_path: Path) -> None:
 def test_load_task_rejects_a_folder_without_config(tmp_path: Path) -> None:
     with pytest.raises(TaskLoadError):
         load_task(tmp_path)
+
+
+def test_task_sha256_changes_when_a_file_is_renamed(tmp_path: Path) -> None:
+    """Same bytes under a different path is a different task."""
+    task_dir = make_task(tmp_path)
+    before = task_sha256(task_dir)
+    (task_dir / "tests" / "test.sh").rename(task_dir / "tests" / "check.sh")
+    assert task_sha256(task_dir) != before
