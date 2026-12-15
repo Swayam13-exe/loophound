@@ -39,7 +39,7 @@ files = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -rs"
 
 [[tool.mypy.overrides]]
 # Harbor ships no py.typed marker, so its annotations are not checked here.

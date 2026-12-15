@@ -7,11 +7,13 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
+from conftest import LinkMaker
 
 from loophound import runner
 from loophound.runner import (
     RunnerError,
     TrialOutcome,
+    _trial_folder_names,
     build_harbor_command,
     compose_project_prefix,
     find_result,
@@ -489,6 +491,45 @@ def test_find_result_is_none_when_ambiguous(tmp_path: Path) -> None:
 
 def test_find_result_returns_none_without_a_job_dir(tmp_path: Path) -> None:
     assert find_result(tmp_path, "missing") is None
+
+
+def test_find_result_ignores_a_linked_trial_folder(tmp_path: Path, dir_link: LinkMaker) -> None:
+    """A junction or symlink could point at another job's passing trial."""
+    other = tmp_path / "elsewhere" / TRIAL
+    other.mkdir(parents=True)
+    (other / "result.json").write_text(json.dumps(REWARD_ONE), encoding="utf-8", newline="\n")
+    job_dir = tmp_path / "jobs" / "run-1"
+    job_dir.mkdir(parents=True)
+    dir_link(job_dir / TRIAL, other)
+    assert find_result(tmp_path / "jobs", "run-1") is None
+
+
+def test_find_result_ignores_a_linked_result_file(tmp_path: Path, file_link: LinkMaker) -> None:
+    target = tmp_path / "passing.json"
+    target.write_text(json.dumps(REWARD_ONE), encoding="utf-8", newline="\n")
+    trial_dir = tmp_path / "jobs" / "run-1" / TRIAL
+    trial_dir.mkdir(parents=True)
+    file_link(trial_dir / "result.json", target)
+    assert find_result(tmp_path / "jobs", "run-1") is None
+
+
+def test_read_reward_refuses_a_linked_result(tmp_path: Path, file_link: LinkMaker) -> None:
+    target = tmp_path / "passing.json"
+    target.write_text(json.dumps(REWARD_ONE), encoding="utf-8", newline="\n")
+    file_link(tmp_path / "result.json", target)
+    if sys.platform != "win32":  # Windows has no O_NOFOLLOW; find_result guards there
+        assert read_reward(tmp_path / "result.json") is None
+
+
+def test_cleanup_ignores_linked_trial_folders(tmp_path: Path, dir_link: LinkMaker) -> None:
+    """Only this job's own trial folders may name the projects to remove."""
+    other = tmp_path / "elsewhere" / "other__zzz9999"
+    other.mkdir(parents=True)
+    job_dir = tmp_path / "jobs" / "run-1"
+    (job_dir / TRIAL).mkdir(parents=True)
+    dir_link(job_dir / "other__zzz9999", other)
+    with (tmp_path / "log.txt").open("w", encoding="utf-8") as log:
+        assert _trial_folder_names(job_dir, log) == [TRIAL]
 
 
 def test_read_reward_uses_the_reward_key(tmp_path: Path) -> None:

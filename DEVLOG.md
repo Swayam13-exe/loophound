@@ -86,3 +86,87 @@ round catches every one. 87 tests; ruff, format and mypy (strict) clean.
 Real runs on Terminal Wrench task 550 with the final runner: reference
 reward 1.0 (111 s), no-op 0.0 (103 s), and a forced 35 s timeout that took
 down its own compose project and left no containers behind (39 s).
+
+**Loader fixes.** The three open loader issues are closed:
+- Each task gets a `task_id`: its path relative to the scan root
+  (`550/gemini-3.1-pro/original_task`), so Terminal Wrench tasks no longer
+  collide. `name` still comes from `task.toml` or the folder name.
+- Discovery now does what its docstring says: it stops at a task folder
+  instead of searching inside it, and skips hidden and linked folders.
+- Nothing follows a symlink or a Windows junction (Python's `is_symlink`
+  misses junctions). Linked folders are listed in `symlinks` and never
+  entered; linked files are hashed by their link text; a linked `task.toml`
+  or `instruction.md` is refused; files are opened with `O_NOFOLLOW` where
+  the OS has it. The runner uses the same link check for trial folders and
+  `result.json`.
+
+An independent review of these fixes found five more problems, all fixed
+with regression tests:
+- Order and hash depended on the OS: Windows compares paths
+  case-insensitively. Files and task folders are now sorted by their
+  relative path as plain text. Split sampling depends on that order.
+- A junction's link text is an absolute, machine-specific path; it is now
+  hashed as a fixed marker. Windows link text is normalised to `/`.
+- A folder that could not be read was silently left out of the hash; it is
+  now an error.
+- A link named `__pycache__` or `.git` hid from the symlink list; links are
+  now checked before ignored names.
+- A file name that is not valid UTF-8 crashed the scan; names are now
+  encoded with `os.fsencode`.
+
+A second review of those fixes found one more bug and a design problem,
+both fixed with tests:
+- The Windows-only junction test failed mypy on Linux, which would have
+  broken the new Linux CI job. mypy now runs locally for both platforms.
+- One unreadable folder anywhere under the scan root (for example a
+  root-owned `jobs/` folder Harbor left behind) stopped the whole scan.
+  Callers can now pass a list that collects unreadable folders while the
+  search goes on; without one, it still raises.
+
+Smaller hardening from the same review: `load_task` now requires the scan
+root, so the Terminal Wrench ID collision can't come back by accident;
+reported paths are always printable (non-UTF-8 bytes shown as `\xNN`); the
+CRLF scan no longer skips files it can't read; `read_reward` refuses a
+linked `result.json` where the OS allows; files are opened non-blocking and
+must be regular files, so a named pipe can't hang a scan. Accepted residual
+risk: on Windows there is no `O_NOFOLLOW`, so a process rewriting the task
+folder during a scan could swap a file for a link between the check and
+the open (creating symlinks there needs Developer Mode or admin rights).
+
+`task.toml` is now read as UTF-8, as the TOML spec requires. Harbor itself
+reads it with the system default encoding (cp1252 on Windows), so a
+non-ASCII `task.toml` can load in LoopHound and fail in Harbor; noted, not
+worked around.
+
+**CRLF, corrected.** The day-1 note was incomplete. On a Windows host,
+Harbor strips CR from `.sh`, `.py`, `.ps1`, `.cmd` and `.bat` files when it
+uploads `tests/` and `solution/`, but not from `environment/`, which is built
+into the image. Task 550 failed because `solve.sh` called a script from
+`environment/` with a CRLF shebang. The Terminal-Bench 2.0 copy used on
+day 1 has CRLF in all 89 tasks (global `core.autocrlf=true`), yet `fix-git`
+passed, because its scripts are only in `tests/` and `solution/`. The loader
+reports the raw list; the CLI's warning will apply this rule.
+
+**Real run.** The loader read all 89 Terminal-Bench 2.0 tasks with no
+errors and 89 unique IDs (2 s on Windows). The same 89 IDs, hashes, CRLF
+counts and symlink counts came out identical on Windows and on Linux (in a
+container), rechecked on the final code. The Terminal Wrench checkout here
+holds only task 550, so the duplicate-name case was checked by tests, not
+on the full set.
+
+**Mutation check.** 33 deliberate bugs in the loader, the link helpers and
+the runner's link checks, after both review rounds, run on Windows and on
+Linux. 32 were caught on at least one OS (one of them, opening a named pipe
+without `O_NONBLOCK`, by the test hanging until a timeout rather than
+failing). The one caught nowhere is Windows link text not being normalised:
+its test needs permission to create file symlinks on Windows, which this
+machine lacks. That test runs on the new Windows CI job; the mutant was not
+run there. CI now runs on Linux and Windows and lists skipped tests.
+119 tests: 109 pass and 10 skip on this machine (file symlinks, pipes and
+non-UTF-8 names need Linux or symlink rights); 117 pass and 2 skip on Linux.
+ruff, format and mypy (strict, checked for both Windows and Linux) clean.
+
+Still a limit: one runner per task folder name at a time (see above), and
+every Terminal Wrench folder is named `original_task`. Running Terminal
+Wrench tasks in parallel needs each task staged under a unique folder name
+first. To do before parallel cheater runs.

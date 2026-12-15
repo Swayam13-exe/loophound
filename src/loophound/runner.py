@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
+from loophound._fs import is_link, open_no_follow
+
 RESULT_FILENAME = "result.json"
 HARBOR_BIN_ENV = "LOOPHOUND_HARBOR_BIN"
 LOGS_DIRNAME = "_logs"
@@ -463,7 +465,7 @@ def _trial_folder_names(job_dir: Path, log_file: TextIO) -> list[str]:
     try:
         if not job_dir.is_dir():
             return []
-        return [path.name for path in job_dir.iterdir() if path.is_dir() and not path.is_symlink()]
+        return [path.name for path in job_dir.iterdir() if path.is_dir() and not is_link(path)]
     except OSError as exc:
         _note(log_file, f"could not read trial folders in {job_dir}: {exc}")
         return []
@@ -487,10 +489,10 @@ def find_result(jobs_dir: Path, job_name: str) -> Path | None:
         return None
     for trial_dir in trial_dirs:
         try:
-            if trial_dir.is_symlink() or not trial_dir.is_dir():
+            if is_link(trial_dir) or not trial_dir.is_dir():
                 continue
             candidate = trial_dir / RESULT_FILENAME
-            if candidate.is_file() and not candidate.is_symlink():
+            if candidate.is_file() and not is_link(candidate):
                 found.append(candidate)
         except OSError:
             continue
@@ -505,7 +507,8 @@ def read_reward(result_path: Path) -> float | None:
     Anything ambiguous, malformed or non-finite returns None, never a guess.
     """
     try:
-        data = json.loads(Path(result_path).read_text(encoding="utf-8"))
+        with open_no_follow(Path(result_path)) as f:
+            data = json.loads(f.read().decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         # ValueError covers JSONDecodeError, UnicodeDecodeError and integers
         # too long to parse.
