@@ -11,6 +11,7 @@ dependencies = [
     # Harbor internals (agent and trial APIs) can change between minor
     # versions, so stay on the version the adapter was written against.
     "harbor>=0.28,<0.29",
+    "tomli-w>=1.0",
 ]
 
 [project.scripts]

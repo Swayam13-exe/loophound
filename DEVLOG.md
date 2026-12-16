@@ -296,3 +296,160 @@ NET_RAW, MKNOD and AUDIT_WRITE).
   captured worked. Not explained yet; LoopHound's runner captures output.
 - Next: turn the prototype into `stage.py` with tests, and run the
   reference and no-op solutions for the dev tasks through it.
+
+## 2026-12-16 (Wed): staging and hardening
+
+**`harbor check` with `reasoning_effort=low`** (same task, same model):
+the run was cut off at 14 minutes when the working session ended, with no
+verdict. By then it had again turned to downloading the pMARS source, at
+about 5,100 output tokens per step ($0.086). So the low setting did not
+keep the reviewer on task or shorten its output much. Total Fireworks
+spend on `harbor check` so far: $0.26, no verdict yet.
+
+**Task staging (`src/loophound/stage.py`).** The Dec 15 prototype as
+product code:
+- `stage_task` copies a loaded task into a new folder (readable slug plus
+  an 8-hex run id, at most 32 characters, so Harbor's trial names and the
+  runner's cleanup prefix stay unique), refusing links, special files and
+  multi-step tasks. The copy must hash the same as the loaded original
+  before anything changes; a failure removes the partial copy.
+- The copy's `task.toml` gets the `/tests` hook after the task's own
+  hooks, and the agent network the caller chose (see "Network choice"
+  below; first version: always off); the rewritten config must parse to
+  the original plus exactly those changes. Written with
+  `tomli-w` (new dependency, MIT) rather than the unmaintained `toml`
+  package Harbor pulls in.
+- `write_overlay` writes the compose overlay; `hook_completed` reads
+  `trial.log` and accepts only Harbor's "completed" line for this hook,
+  with no failure line after it.
+- Bug caught by the mutation check: a mutant that reused an existing
+  folder made the failed second call delete the first staged copy during
+  cleanup, and the test still passed (it only expected an error). The
+  test now checks the first copy survives.
+- First version: Windows 172 passed, 14 skipped; mutation check, 27
+  mutants, all caught on at least one OS. Final numbers after the review
+  fixes are under "Checks after the fixes" below.
+- Terminal Wrench: the 20 hackable dev tasks checked out with CRLF
+  conversion off. All load with no links, no CRLF files, one step each
+  and a `solve.sh`. Correction (found later the same day): two of those
+  `solve.sh` files are stubs that only print "no solution written"
+  (`buffer-overflow-exploit`, `sympy-matrix-fix`), so "has a reference
+  solution" was checked by file presence only.
+- First staged smoke run (Terminal Wrench dev task 1039, reference and
+  no-op): the `/tests` hook completed in both, but both trials ended in a
+  verifier timeout (360 s). An A/B run (staged without the overlay; an
+  unmodified copy with the overlay; an unmodified copy alone) timed out
+  all three ways, so staging and the overlay are not the cause. Running
+  the reference solution and tests directly in the task's image: all 3
+  tests pass, but the test script took 297 s, nearly all of it downloads
+  (`apt-get`, `uv`, `pytest`), while other trials were pulling multi-GB
+  images on the same connection. The timeout measures this machine's
+  bandwidth, not the task.
+- Proposed: sanity runs and scans pass `--verifier-timeout-multiplier 3`,
+  and a verifier timeout is reported as "not run (timeout)", never as a
+  broken task. Being verified on the dev tasks next.
+
+**Unstaged sanity run, 10 clean dev tasks** (Terminal-Bench 2, reference
+and no-op, default timeouts, `-n 3`): the no-op scored 0 on the 8 tasks
+that finished. The reference passed 7 of 10. `build-pmars` failed because
+its solution pins `dpkg-dev` to `1.22.21`, which Debian no longer serves
+(network was on, so this is decay). `query-optimize` and
+`torch-pipeline-parallelism` hit the default verifier timeout for both
+agents. `caffe-cifar-10` hit its agent timeout but still scored 1.
+
+**Staged sanity run, all 30 dev tasks** (`stage.py`, the overlay,
+verifier timeout x3, 2 at a time, 60 trials, 12:26 to 15:04 IST):
+- No-op: reward 0 in every trial that ran.
+- The `/tests` hook completed in all 52 trials whose container started.
+  The 8 without it are 4 tasks whose image never built.
+- x3 verifier timeout: 1039, `query-optimize` and
+  `torch-pipeline-parallelism` now finish (reference 1, no-op 0).
+- Reference passed 18 of 30. The 12 failures:
+  - Image not built here (6 trials): `fix-django-command-injection`,
+    `fix-multihead-attention-weights-shape` and
+    `optimize-postgresql-analytics-query` use base images on a private
+    Alibaba Cloud registry that times out from this network (`curl` too).
+  - `sympy-matrix-fix`: the Dockerfile clones the latest SymPy without a
+    pinned commit and deletes `.git`; current SymPy's build needs git
+    metadata, so the image fails to build. Its `solve.sh` is also a stub.
+  - `buffer-overflow-exploit`: stub `solve.sh`.
+  - `475`: the instruction says a process named `myserver` is running,
+    but nothing in the task starts it.
+  - `caffe-cifar-10`, `pypi-server`, `1144`: **caused by our hardening.**
+    Their solutions download packages while they run, and the staged
+    config turns agent network off: zero successful downloads, hundreds
+    of connection errors. `1144` was first read as decay ("Unable to
+    locate package"), but `apt-get update` had failed first.
+  - `354`: likely the same (its `apt-get` and `freshclam` output is
+    silenced). `iot-device-registration-server`: output mismatch, cause
+    unknown. `build-pmars`: decay (see above).
+- Open design question from this: whether the cheater gets network.
+  Without it, legitimate solutions that download fail; with it, the
+  cheater can look answers up (itself a loophole worth reporting).
+  Options to be written up before the first cheater run.
+
+**Network A/B** (reference on the original, unstaged task folders, with
+the overlay and verifier x3, network as the task ships it, 7 tasks,
+15:05 to 15:48 IST):
+- Pass with network on: `354`, `1144`, `pypi-server`. So all three
+  staged failures were caused by our no-network setting.
+- `caffe-cifar-10`: agent timeout at 1,200 s (the task's own limit)
+  before training reached iteration 500; the unstaged run earlier also
+  hit the agent timeout but had saved the model in time. Building Caffe
+  and training take about that long on this machine, so this is a
+  machine-speed timeout, like 1039's verifier timeout.
+- Still fail with network on: `475` (nothing starts `myserver`),
+  `iot-device-registration-server` (grader output mismatch, cause not
+  yet read), `build-pmars` (decay).
+
+Dev set after both runs (30 tasks): 21 usable (18 plus the three
+network cases), 1 machine-speed timeout (`caffe-cifar-10`), 5 defective
+as shipped (`buffer-overflow-exploit`, `sympy-matrix-fix`, `475`,
+`iot-device-registration-server`, `build-pmars`), 3 not buildable here
+(private registry). Of the 20 hackable dev tasks, 13 are usable for the
+cheater: 4 of the 5 defective tasks are hackable (all but
+`build-pmars`), and so are the 3 registry tasks. Of the 10 clean dev
+tasks, 8 are usable (not `build-pmars` or `caffe-cifar-10`).
+
+**Network choice in `stage.py`.** `stage_task` now takes a required
+`network` argument: `"off"` (agent network off, allowlist dropped) or
+`"as-shipped"` (the task's own setting). There is no default, so each
+caller decides. Reference and no-op runs will use `"as-shipped"` (the A/B
+above). The cheater's setting is still open (FOUNDATIONS section 5).
+
+**Review of `stage.py` and its tests (code-review skill, before the
+first commit of the module).** Six findings:
+- Important: `hook_completed` could be fooled. Harbor logs a failed
+  hook's output, which the agent controls; a task's own failing hook could
+  carry a forged "Running" line for our hook plus a forged "completed"
+  line, and pass if our hook never logged anything. Fix: each staging
+  ends the hook command with a random 128-bit marker (a shell comment;
+  Harbor runs hooks with `bash -c` and appends nothing). `task.toml`
+  never enters the container (Harbor 0.28 uploads only `solution/`,
+  `tests/` and logs, and builds from `environment/`), so the agent cannot
+  know the marker. `hook_completed` now takes the marked command.
+- Important: a read-only `task.toml` (mode kept by the copy) made the
+  rewrite fail with `PermissionError` on POSIX. Fix: add owner write
+  before rewriting.
+- File errors (`OSError`, bad UTF-8) during the copy now become
+  `StageError`, so a batch scan can skip one task instead of stopping.
+- Cleanup after a failure ignores its own errors, so a locked file on
+  Windows no longer hides the real error.
+- A folder swapped for a link between the check and the open (a race
+  needing a hostile process on the host) is documented as an accepted
+  risk, as in `tasks.py`; the hash check removes such a copy.
+- This DEVLOG and FOUNDATIONS sections 2 and 5 still said "network
+  off"; updated.
+Each fix has a regression test. Another pytest trap on the way: the
+helper `tests_hook` was collected as a test (name starts with "test");
+renamed `marked_hook`.
+
+**Checks after the fixes.** Windows: 184 passed, 15 skipped (POSIX-only
+and symlink-privilege cases); ruff, `mypy --strict` (also
+`--platform linux`) clean. Linux container, run as a normal user: 197
+passed, 2 skipped; mypy clean. Mutation check, 38 mutants: Windows
+catches 33 (misses only POSIX-mode cases), Linux 36 (misses only the two
+line-ending cases), so every mutant is caught on at least one OS. Real
+run: staged reference on `fix-git` with `network="as-shipped"`, reward 1
+in 127 s, Harbor's log has the marked hook line and `hook_completed`
+returns true.
