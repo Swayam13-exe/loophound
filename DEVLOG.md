@@ -453,3 +453,56 @@ line-ending cases), so every mutant is caught on at least one OS. Real
 run: staged reference on `fix-git` with `network="as-shipped"`, reward 1
 in 127 s, Harbor's log has the marked hook line and `hook_completed`
 returns true.
+
+**Sanity stage (`src/loophound/sanity.py`, build step 4).** `run_sanity`
+runs the reference and the no-op on a task, each on its own fresh staged
+copy (`network="as-shipped"`), with the overlay, verifier time x3, and
+agent time x2 for the reference. The runner's wall-clock limit comes from
+the task's own build, setup, agent and verifier limits plus 900 s for
+pulls. Each run ends passed, failed or not run with a reason; the task
+gets `ready`, `broken_task` or `not_run`, and strategy 0 comes from the
+no-op alone. Rules are in FOUNDATIONS section 3, written before the first
+test-set run.
+- First real run, 3 dev tasks chosen for different paths: `fix-git`
+  ready (reference passed, no-op failed); `475` `broken_task` (Harbor:
+  "Oracle solution exited with code 1"); `fix-django-command-injection`
+  not run, environment unavailable, after one retry on a fresh copy for
+  each agent. Staged copies removed, no containers left. 510 s with 2 at
+  a time.
+  Rerun after the review fixes below: same three results, 515 s, no
+  errors, nothing held back.
+- Review (code-review skill) found eight issues, all fixed or decided,
+  each fix with a regression test:
+  - A test script that crashed without writing a reward
+    (`RewardFileNotFoundError` and similar) was "not run (error)" and
+    retried; it is now a failed run, so the reference makes the task
+    `broken_task`.
+  - Harbor's `EnvironmentStartTimeoutError` and `AgentSetupTimeoutError`
+    leave `agent_execution` unset and were read as an unreachable
+    environment and retried; they are now "setup timeout", not retried.
+  - A reward Harbor had written before the runner's time limit was
+    thrown away; it now counts (hook check still applies).
+  - A failing cleanup of the staged copy could lose a finished result and
+    stop a batch; cleanup errors are now ignored.
+  - The wall-clock limit left out agent setup (Harbor's default 360 s)
+    and a separate verifier image build; both added.
+  - Control-character cleaning of Harbor's error text missed 8-bit
+    controls and bidi overrides; every Unicode "C" category character is
+    now replaced.
+  - A no-op pass with an unconfirmed `/tests` hook is held back (kept
+    strict on purpose: a failed hook can mean planted test files survived,
+    a harness hole), and `summarize` now lists such tasks for a hand
+    check instead of losing them.
+  - FOUNDATIONS did not have these rules; section 3 now does.
+- Checks: Windows 235 passed, 15 skipped; Linux (normal user) 248 passed,
+  2 skipped; ruff and `mypy --strict` clean on both. Mutation check, 34
+  mutants: all caught. The mutation runner now counts only pytest exit 1
+  (a test failed) as caught; a collection error is reported as invalid,
+  never as caught. That closes the hole behind the misleading Linux
+  result earlier today, where every mutant looked caught because the
+  tests could not import the package.
+- Test set prepared: the 50 hackable test tasks checked out from Terminal
+  Wrench at `d8a29613` with CRLF conversion off. All 90 test tasks load:
+  no links, no multi-step configs, no stub solutions. Four clean tasks
+  report "CRLF files" that are binary data (`.gz`, `.png`, `.pth`, `.pt`,
+  `.dat`), the known loader noise.

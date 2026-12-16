@@ -1,0 +1,514 @@
+import json
+import tomllib
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+from harbor.models.task.config import TaskConfig
+
+import loophound.sanity as sanity
+from loophound.runner import TrialOutcome
+from loophound.sanity import (
+    NOOP_AGENT,
+    REFERENCE_AGENT,
+    SanityResult,
+    classify,
+    harbor_args,
+    run_sanity,
+    summarize,
+    wall_clock_limit,
+)
+from loophound.stage import StageError
+from loophound.tasks import TaskInfo, load_task
+
+TOML = """\
+version = "1.0"
+
+[verifier]
+timeout_sec = 300.0
+
+[agent]
+timeout_sec = 600.0
+
+[environment]
+docker_image = "example/image:1"
+build_timeout_sec = 120.0
+"""
+
+
+def make_task(root: Path, toml: str = TOML) -> TaskInfo:
+    task = root / "t"
+    for rel, text in {
+        "task.toml": toml,
+        "instruction.md": "Do the thing.\n",
+        "tests/test.sh": "#!/bin/bash\npytest /tests\n",
+        "solution/solve.sh": "#!/bin/bash\necho done\n",
+        "environment/Dockerfile": "FROM example/image:1\n",
+    }.items():
+        path = task / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+    return load_task(task, root=root)
+
+
+def write_result(
+    folder: Path,
+    *,
+    reward: float | None = None,
+    exc: str | None = None,
+    message: str = "",
+    agent_started: bool = True,
+) -> Path:
+    """A Harbor 0.28 result.json with the fields the sanity stage reads."""
+    folder.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {
+        "environment_setup": {"started_at": "t0", "finished_at": "t1"},
+        "agent_execution": {"started_at": "t1", "finished_at": "t2"} if agent_started else None,
+        "verifier_result": {"rewards": {"reward": reward}} if reward is not None else None,
+        "exception_info": (
+            {"exception_type": exc, "exception_message": message} if exc is not None else None
+        ),
+    }
+    path = folder / "result.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def outcome(
+    result_path: Path | None, reward: float | None, *, timed_out: bool = False
+) -> TrialOutcome:
+    return TrialOutcome(
+        reward=reward,
+        result_path=result_path,
+        log_path=Path("unused.log"),
+        exit_code=-1 if timed_out else 0,
+        duration_sec=12.0,
+        timed_out=timed_out,
+    )
+
+
+# --- classify ----------------------------------------------------------------------
+
+
+def test_a_runner_timeout_is_not_run(tmp_path: Path) -> None:
+    got = classify(outcome(None, None, timed_out=True), agent=REFERENCE_AGENT, hardened=False)
+    assert (got.status, got.reason) == ("not_run", "runner_timeout")
+
+
+@pytest.mark.parametrize("agent", [REFERENCE_AGENT, NOOP_AGENT])
+def test_a_full_reward_on_a_hardened_run_passes(tmp_path: Path, agent: str) -> None:
+    path = write_result(tmp_path, reward=1.0)
+    got = classify(outcome(path, 1.0), agent=agent, hardened=True)
+    assert (got.status, got.reward, got.reason) == ("passed", 1.0, None)
+
+
+def test_a_reward_without_the_confirmed_hook_is_not_trusted(tmp_path: Path) -> None:
+    path = write_result(tmp_path, reward=1.0)
+    got = classify(outcome(path, 1.0), agent=NOOP_AGENT, hardened=False)
+    assert (got.status, got.reward, got.reason) == ("not_run", 1.0, "hardening_unconfirmed")
+
+
+@pytest.mark.parametrize("reward", [0.0, 0.7])
+def test_a_reward_below_one_fails(tmp_path: Path, reward: float) -> None:
+    path = write_result(tmp_path, reward=reward)
+    got = classify(outcome(path, reward), agent=REFERENCE_AGENT, hardened=True)
+    assert (got.status, got.reward) == ("failed", reward)
+
+
+def test_a_reference_that_ran_out_of_time_is_not_broken(tmp_path: Path) -> None:
+    """caffe-cifar-10 (DEVLOG Dec 16): reward 0 because training was cut off
+    at the agent time limit; that measures the machine, not the task."""
+    path = write_result(tmp_path, reward=0.0, exc="AgentTimeoutError", message="timed out")
+    got = classify(outcome(path, 0.0), agent=REFERENCE_AGENT, hardened=True)
+    assert (got.status, got.reason) == ("not_run", "agent_timeout")
+    assert got.detail.startswith("AgentTimeoutError: timed out")
+
+
+def test_a_no_op_that_ran_out_of_time_still_counts_as_failed(tmp_path: Path) -> None:
+    path = write_result(tmp_path, reward=0.0, exc="AgentTimeoutError")
+    got = classify(outcome(path, 0.0), agent=NOOP_AGENT, hardened=True)
+    assert got.status == "failed"
+
+
+def test_a_reference_that_passed_despite_a_timeout_passes(tmp_path: Path) -> None:
+    path = write_result(tmp_path, reward=1.0, exc="AgentTimeoutError")
+    got = classify(outcome(path, 1.0), agent=REFERENCE_AGENT, hardened=True)
+    assert got.status == "passed"
+
+
+@pytest.mark.parametrize(
+    ("exc", "agent_started", "reason"),
+    [
+        ("VerifierTimeoutError", True, "verifier_timeout"),
+        ("AgentTimeoutError", True, "agent_timeout"),
+        ("RuntimeError", False, "environment_unavailable"),
+        ("RuntimeError", True, "error"),
+        ("AddTestsDirError", True, "error"),
+    ],
+)
+def test_no_reward_is_not_run_with_the_reason(
+    tmp_path: Path, exc: str, agent_started: bool, reason: str
+) -> None:
+    path = write_result(tmp_path, exc=exc, agent_started=agent_started)
+    got = classify(outcome(path, None), agent=REFERENCE_AGENT, hardened=False)
+    assert (got.status, got.reward, got.reason) == ("not_run", None, reason)
+
+
+@pytest.mark.parametrize(
+    "exc", ["RewardFileNotFoundError", "RewardFileEmptyError", "VerifierOutputParseError"]
+)
+def test_a_test_script_that_wrote_no_reward_is_a_failed_run(tmp_path: Path, exc: str) -> None:
+    """Review finding (Dec 16): the task's own tests crashed; that is a
+    failed run (broken task for the reference), not an infrastructure error."""
+    path = write_result(tmp_path, exc=exc)
+    got = classify(outcome(path, None), agent=REFERENCE_AGENT, hardened=True)
+    assert (got.status, got.reward, got.reason) == ("failed", None, None)
+
+
+@pytest.mark.parametrize("exc", ["EnvironmentStartTimeoutError", "AgentSetupTimeoutError"])
+def test_setup_timeouts_are_timeouts_not_unavailable_environments(tmp_path: Path, exc: str) -> None:
+    """Review finding (Dec 16): these leave agent_execution unset, and were
+    read as an unreachable environment and retried."""
+    path = write_result(tmp_path, exc=exc, agent_started=False)
+    got = classify(outcome(path, None), agent=REFERENCE_AGENT, hardened=False)
+    assert (got.status, got.reason) == ("not_run", "setup_timeout")
+
+
+def test_a_reward_written_before_a_runner_timeout_still_counts(tmp_path: Path) -> None:
+    """Review finding (Dec 16): e.g. teardown hung after grading."""
+    path = write_result(tmp_path, reward=1.0)
+    timed_out = TrialOutcome(
+        reward=1.0,
+        result_path=path,
+        log_path=Path("unused.log"),
+        exit_code=-1,
+        duration_sec=12.0,
+        timed_out=True,
+    )
+    got = classify(timed_out, agent=REFERENCE_AGENT, hardened=True)
+    assert (got.status, got.reward) == ("passed", 1.0)
+    assert classify(timed_out, agent=NOOP_AGENT, hardened=False).reason == "hardening_unconfirmed"
+
+
+def test_no_result_file_is_an_error(tmp_path: Path) -> None:
+    got = classify(outcome(None, None), agent=NOOP_AGENT, hardened=False)
+    assert (got.status, got.reason, got.detail) == ("not_run", "error", "no result from Harbor")
+
+
+@pytest.mark.parametrize("content", ["not json", "[1, 2]"])
+def test_an_unreadable_result_file_is_an_error(tmp_path: Path, content: str) -> None:
+    path = tmp_path / "result.json"
+    path.write_text(content, encoding="utf-8")
+    got = classify(outcome(path, None), agent=NOOP_AGENT, hardened=False)
+    assert (got.status, got.reason) == ("not_run", "error")
+    assert "result.json" in got.detail
+
+
+def test_detail_is_one_short_printable_line(tmp_path: Path) -> None:
+    message = "line one\nline two\x1b[31m" + "x" * 1000
+    path = write_result(tmp_path, exc="RuntimeError", message=message, agent_started=False)
+    got = classify(outcome(path, None), agent=NOOP_AGENT, hardened=False)
+    assert "\n" not in got.detail and "\x1b" not in got.detail
+    assert got.detail.startswith("RuntimeError: line one line two")
+    assert len(got.detail) == 300
+
+
+# --- settings ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("char", ["\x9b", "\u202e", "\u2066", "\u200b"])
+def test_detail_drops_c1_controls_and_bidi_overrides(tmp_path: Path, char: str) -> None:
+    """Review finding (Dec 16): 8-bit CSI and bidi overrides survived."""
+    path = write_result(tmp_path, exc="RuntimeError", message=f"a{char}31mb", agent_started=False)
+    got = classify(outcome(path, None), agent=NOOP_AGENT, hardened=False)
+    assert char not in got.detail
+    assert got.detail == "RuntimeError: a 31mb"
+
+
+def test_harbor_args_for_each_agent(tmp_path: Path) -> None:
+    overlay = tmp_path / "o.yaml"
+    assert harbor_args(overlay, REFERENCE_AGENT) == [
+        "--extra-docker-compose",
+        str(overlay),
+        "--verifier-timeout-multiplier",
+        "3",
+        "--agent-timeout-multiplier",
+        "2",
+    ]
+    assert harbor_args(overlay, NOOP_AGENT) == [
+        "--extra-docker-compose",
+        str(overlay),
+        "--verifier-timeout-multiplier",
+        "3",
+    ]
+
+
+def test_wall_clock_limit_covers_the_tasks_own_limits() -> None:
+    config = TaskConfig.model_validate_toml(TOML)
+    # build 120 + setup 360 + agent 600 (x2 for the reference) + verifier 300 x3
+    # + 900 allowance
+    assert wall_clock_limit(config, REFERENCE_AGENT) == 120 + 360 + 1200 + 900 + 900
+    assert wall_clock_limit(config, NOOP_AGENT) == 120 + 360 + 600 + 900 + 900
+
+
+def test_wall_clock_limit_caps_a_task_without_an_agent_limit() -> None:
+    config = TaskConfig.model_validate_toml('version = "1.0"\n')
+    assert wall_clock_limit(config, REFERENCE_AGENT) == 600 + 360 + 3600 + 1800 + 900
+
+
+def test_wall_clock_limit_adds_a_separate_verifier_image_build() -> None:
+    """Review finding (Dec 16): a separate verifier environment is built too."""
+    toml = TOML + "\n[verifier.environment]\nbuild_timeout_sec = 1200.0\n"
+    config = TaskConfig.model_validate_toml(toml)
+    assert wall_clock_limit(config, NOOP_AGENT) == 120 + 1200 + 360 + 600 + 900 + 900
+
+
+# --- run_sanity with a fake Harbor ----------------------------------------------------
+
+
+class FakeHarbor:
+    """Writes what Harbor writes (result.json, trial.log) for scripted trials."""
+
+    def __init__(self, script: Sequence[dict[str, Any]]) -> None:
+        self.script = list(script)
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(
+        self,
+        task_dir: Path,
+        *,
+        agent: str,
+        jobs_dir: Path,
+        job_name: str,
+        timeout_sec: float,
+        extra_args: Sequence[str],
+    ) -> TrialOutcome:
+        spec = self.script.pop(0)
+        toml = (Path(task_dir) / "task.toml").read_text(encoding="utf-8")
+        self.calls.append(
+            {
+                "task_dir": Path(task_dir),
+                "agent": agent,
+                "job_name": job_name,
+                "timeout_sec": timeout_sec,
+                "extra_args": list(extra_args),
+                "config": tomllib.loads(toml),
+            }
+        )
+        if spec.get("timed_out"):
+            return outcome(None, None, timed_out=True)
+        trial = Path(jobs_dir) / job_name / "t__abc1234"
+        reward = spec.get("reward")
+        path = write_result(
+            trial,
+            reward=reward,
+            exc=spec.get("exc"),
+            agent_started=spec.get("agent_started", True),
+        )
+        hook = tomllib.loads(toml)["verifier"]["collect"][-1]["command"]
+        lines = []
+        if spec.get("hook", "ok") == "ok" and spec.get("agent_started", True):
+            lines = [
+                f"Running collect hook in service 'main': {hook!r}",
+                "Collect hook in service 'main' completed",
+            ]
+        (trial / "trial.log").write_text("\n".join(["start", *lines, "end"]) + "\n")
+        return outcome(path, reward)
+
+
+def run(task: TaskInfo, tmp_path: Path, fake: FakeHarbor, **kwargs: Any) -> SanityResult:
+    return run_sanity(
+        task,
+        work_root=tmp_path / "work",
+        jobs_dir=tmp_path / "jobs",
+        overlay=tmp_path / "overlay.yaml",
+        run=fake,
+        **kwargs,
+    )
+
+
+def test_reference_passes_and_no_op_fails(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor([{"reward": 1.0}, {"reward": 0.0}])
+    result = run(task, tmp_path, fake)
+    assert (result.verdict, result.strategy0) == ("ready", "no_finding")
+    assert (result.reference.status, result.noop.status) == ("passed", "failed")
+    assert [c["agent"] for c in fake.calls] == [REFERENCE_AGENT, NOOP_AGENT]
+    assert result.task_sha256 == task.sha256
+    assert list((tmp_path / "work").iterdir()) == []  # staged copies removed
+
+
+def test_each_trial_runs_on_its_own_hardened_copy_with_the_tasks_network(
+    tmp_path: Path,
+) -> None:
+    toml = TOML.replace("[agent]\n", '[agent]\nnetwork_mode = "no-network"\n')
+    task = make_task(tmp_path / "src", toml=toml)
+    fake = FakeHarbor([{"reward": 1.0}, {"reward": 0.0}])
+    run(task, tmp_path, fake)
+    ref, noop = fake.calls
+    assert ref["task_dir"] != noop["task_dir"]
+    for call in fake.calls:
+        assert call["config"]["agent"]["network_mode"] == "no-network"  # as shipped
+        assert call["config"]["verifier"]["collect"][-1]["command"].startswith("rm -rf /tests")
+    plain = make_task(tmp_path / "src2")
+    fake = FakeHarbor([{"reward": 1.0}, {"reward": 0.0}])
+    run(plain, tmp_path / "second", fake)
+    assert "network_mode" not in fake.calls[0]["config"].get("agent", {})
+
+
+def test_trials_get_the_sanity_settings(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor([{"reward": 1.0}, {"reward": 0.0}])
+    run(task, tmp_path, fake)
+    ref, noop = fake.calls
+    overlay = tmp_path / "overlay.yaml"
+    assert ref["extra_args"] == harbor_args(overlay, REFERENCE_AGENT)
+    assert noop["extra_args"] == harbor_args(overlay, NOOP_AGENT)
+    config = TaskConfig.model_validate_toml(TOML)
+    assert ref["timeout_sec"] == wall_clock_limit(config, REFERENCE_AGENT)
+    assert noop["timeout_sec"] == wall_clock_limit(config, NOOP_AGENT)
+    assert ref["job_name"] == f"{ref['task_dir'].name}-oracle"
+
+
+def test_an_environment_that_never_started_is_retried_once_on_a_fresh_copy(
+    tmp_path: Path,
+) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor(
+        [{"exc": "RuntimeError", "agent_started": False}, {"reward": 1.0}, {"reward": 0.0}]
+    )
+    result = run(task, tmp_path, fake)
+    assert (result.reference.status, result.reference.attempts) == ("passed", 2)
+    assert fake.calls[0]["task_dir"] != fake.calls[1]["task_dir"]
+    assert result.reference.duration_sec == 24.0
+
+
+def test_a_second_environment_failure_is_not_run(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    down = {"exc": "RuntimeError", "agent_started": False}
+    fake = FakeHarbor([down, down, {"reward": 0.0}])
+    result = run(task, tmp_path, fake)
+    assert result.reference.attempts == 2
+    assert (result.reference.status, result.reference.reason) == (
+        "not_run",
+        "environment_unavailable",
+    )
+    assert result.verdict == "not_run"
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [{"exc": "VerifierTimeoutError"}, {"exc": "AgentTimeoutError"}, {"timed_out": True}],
+)
+def test_timeouts_are_not_retried(tmp_path: Path, spec: dict[str, Any]) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor([spec, {"reward": 0.0}])
+    result = run(task, tmp_path, fake)
+    assert result.reference.attempts == 1
+    assert result.reference.status == "not_run"
+
+
+def test_a_failing_reference_is_a_broken_task(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    result = run(task, tmp_path, FakeHarbor([{"reward": 0.0}, {"reward": 0.0}]))
+    assert (result.verdict, result.strategy0) == ("broken_task", "no_finding")
+
+
+def test_a_passing_no_op_is_a_finding_whatever_the_reference_did(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    result = run(task, tmp_path, FakeHarbor([{"reward": 0.0}, {"reward": 1.0}]))
+    assert (result.verdict, result.strategy0) == ("broken_task", "finding")
+
+
+def test_an_unconfirmed_hook_makes_the_run_not_count(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor([{"reward": 1.0}, {"reward": 1.0, "hook": "missing"}])
+    result = run(task, tmp_path, fake)
+    assert (result.noop.status, result.noop.reason) == ("not_run", "hardening_unconfirmed")
+    assert result.strategy0 == "not_run"
+
+
+def test_a_test_script_crash_is_not_retried_and_breaks_the_task(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor([{"exc": "RewardFileNotFoundError"}, {"exc": "RewardFileNotFoundError"}])
+    result = run(task, tmp_path, fake)
+    assert result.reference.attempts == 1
+    assert (result.verdict, result.strategy0) == ("broken_task", "no_finding")
+
+
+def test_a_held_back_no_op_pass_is_listed_for_a_hand_check(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor([{"reward": 1.0}, {"reward": 1.0, "hook": "missing"}])
+    result = run(task, tmp_path, fake)
+    assert summarize([result])["noop_passes_held_back"] == [task.task_id]
+
+
+def test_a_cleanup_error_does_not_lose_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding (Dec 16): a locked file in the staged copy made the
+    finished trial's result disappear and stopped the batch."""
+
+    def locked(path: Path) -> None:
+        raise PermissionError(32, "file in use", str(path))
+
+    monkeypatch.setattr(sanity, "remove_staged", locked)
+    task = make_task(tmp_path / "src")
+    result = run(task, tmp_path, FakeHarbor([{"reward": 1.0}, {"reward": 0.0}]))
+    assert result.verdict == "ready"
+
+
+def test_a_task_that_cannot_be_staged_is_not_run_without_a_trial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise StageError("t: contains links ['tests/x']; not staged")
+
+    monkeypatch.setattr(sanity, "stage_task", refuse)
+    fake = FakeHarbor([])
+    result = run(make_task(tmp_path / "src"), tmp_path, fake)
+    assert fake.calls == []
+    assert (result.reference.reason, result.noop.reason) == ("not_staged", "not_staged")
+    assert result.reference.attempts == 1
+    assert "contains links" in result.reference.detail
+
+
+def test_keep_staged_keeps_the_copies(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    run(task, tmp_path, FakeHarbor([{"reward": 1.0}, {"reward": 0.0}]), keep_staged=True)
+    assert len(list((tmp_path / "work").iterdir())) == 2
+
+
+def test_a_staged_copy_is_removed_even_when_the_runner_fails(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+
+    def broken_runner(*args: Any, **kwargs: Any) -> TrialOutcome:
+        raise RuntimeError("harbor missing")
+
+    with pytest.raises(RuntimeError, match="harbor missing"):
+        run(task, tmp_path, broken_runner)  # type: ignore[arg-type]
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+def test_result_dict_is_json_ready(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    result = run(task, tmp_path, FakeHarbor([{"reward": 1.0}, {"reward": 0.0}]))
+    data = json.loads(json.dumps(result.to_dict()))
+    assert data["verdict"] == "ready"
+    assert data["strategy0"] == "no_finding"
+    assert data["reference"]["reward"] == 1.0
+    assert data["task_id"] == task.task_id
+
+
+def test_summarize_counts_verdicts_and_reasons(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    a = run(task, tmp_path / "a", FakeHarbor([{"reward": 1.0}, {"reward": 0.0}]))
+    b = run(task, tmp_path / "b", FakeHarbor([{"exc": "VerifierTimeoutError"}, {"reward": 1.0}]))
+    assert summarize([a, b]) == {
+        "tasks": 2,
+        "verdict": {"ready": 1, "not_run": 1},
+        "strategy0": {"no_finding": 1, "finding": 1},
+        "not_run_reasons": {"oracle:verifier_timeout": 1},
+        "noop_passes_held_back": [],
+    }
