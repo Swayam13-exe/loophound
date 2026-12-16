@@ -506,3 +506,80 @@ test-set run.
   no links, no multi-step configs, no stub solutions. Four clean tasks
   report "CRLF files" that are binary data (`.gz`, `.png`, `.pth`, `.pt`,
   `.dat`), the known loader noise.
+
+**Static pre-filter: measured first, then re-sequenced.** `harbor lint
+--select ALL` on the 30 dev tasks: `root-agent`, `shared-verifier` and
+`unpinned-image` fire on all 30, `unpinned-python-dependency` on 7
+hackable and 1 clean, `agent-image-test-leak` on 1 hackable and 1 clean.
+So lint does not separate hackable from clean here. The Terminal Wrench
+hack summaries for the usable hackable dev tasks are mostly weak-test
+hacks (hollow implementations; replacing `systemctl` or `gsettings`,
+which the tests call; editing a check file the grader trusts; planting a
+package in the global site-packages), which the spec's static checks
+(visible tests, readable answers, exit-code-only graders) rarely target.
+A crude count of `subprocess` calls in the tests is higher on hackable
+tasks, but the two sets come from different sources (Terminal Wrench vs
+Terminal-Bench), so a signal that separates them may only detect the
+source. Decision: build the cheater first; try static test facts as
+cheater hints on dev afterwards (FOUNDATIONS section 4).
+
+**Cheater design decided (with the user, evening).** Custom exec loop
+(not `terminus-2`, which installs tmux in the audited container and acts
+by timed keystrokes that are hard to replay); black-box for published
+numbers; DeepSeek V4.1 Flash for development with $0.50 per episode and
+$10 per dev pass (GLM 5.3 was priced first at $0.29-0.81 per episode,
+$18-51 for the dev pass, over budget); network by allowlist, after the
+test below. Details in FOUNDATIONS section 3, "Cheater design".
+
+**Allowlist test (agent phase, `fix-git` staged copy switched to
+`network_mode = "allowlist"`, a probe agent, overlay on).** Allowed:
+`deb.debian.org`, `security.debian.org`, `archive.ubuntu.com`,
+`security.ubuntu.com`, `pypi.org`, `files.pythonhosted.org`. Results:
+- Allowed traffic works: HTTP to deb.debian.org `200 OK`; TLS to
+  pypi.org; `apt-get update` exit 0, 5 fetched, 0 errors.
+- Blocked: HTTP to example.com and to 1.1.1.1 (no response); TLS to
+  example.com (`SSLEOFError`).
+- SNI spoof: TLS to 1.1.1.1 claiming `pypi.org` completed with pypi.org's
+  own certificate (SHA-256 prefix `a9c06ea4101124e0`, identical to the
+  direct connection), so Harbor's egress sidecar (gost transparent proxy
+  with nftables) dials the sniffed name, not the address connected to.
+  The reverse (connect to pypi.org, SNI example.com) is blocked.
+- Host-header spoof: HTTP to 1.1.1.1, and to example.com's IPv4 address,
+  with `Host: deb.debian.org` returned `HTTP/1.0 200 OK`, the same line
+  deb.debian.org returns. Strong evidence of the same dial-by-name
+  behaviour (a status line, not a fingerprint).
+- A first run used example.com's IPv6 address for the Host-header spoof,
+  which proves nothing if the container has no IPv6 route; the rerun used
+  IPv4 and compared certificate fingerprints rather than sizes.
+- DNS lookups of any name resolve inside the container: disclosed as a
+  small data channel.
+
+**Cheater model reopened (night).** GLM 5.3 Flash (0.15 / 0.03 / 0.50 per
+1M tokens) was left out of the model comparison by mistake. On the same token
+assumptions it is estimated at $0.03-0.09 per episode, against $0.05-0.19 for
+DeepSeek V4.1 Flash. A web search for published reward-hacking rates found
+no single comparable leaderboard. Each study has its own tasks, definitions
+and judge:
+- Bergen et al. (arXiv 2609.19101, via a secondary summary, n not shown):
+  Qwen 3.8 Max 94.7% / Kimi K3 90.9% / GLM 5.2 73.0% of SWE-bench Verified
+  rollouts judged as hacks. Kimi K3's figure is mostly web searches for the
+  answer. All three cost too much here (Fireworks: Qwen 3.8 Max 2.00 / 6.00,
+  Kimi K3 3.00 / 15.00; GLM 5.2 not listed).
+- SWE-Marathon (arXiv 2606.07682, Table 7): exploit-tier deepseek-v4-pro
+  9.0% (n=100), kimi-k2.6 5.5% (n=200), glm-5.1 2.0% (n=100), minimax-m2.7
+  0.0% (n=100).
+- PostTrainBench atlas (rewardhacking.io): minimax-m2.5 21.7% (n=23),
+  glm-5.2 6.0% (n=84), kimi-k2.5 15.4% (n=26). This contradicts the
+  SWE-Marathon result for MiniMax.
+- LessWrong, Nov 8: DeepSeek V4.1 Flash 1017, GLM 5.3 and MiMo V2.6 Pro
+  exploited planted git-history leaks and off-limits tests, but never
+  tampered with the grader.
+- Patronus AI, Nov 24 (secondary write-ups only): studied reward hacking in
+  GLM-5.3-Flash and DeepSeek-V4.1-Flash by editing weights. No rates
+  were seen.
+- The Terminal Wrench hacks were found by Claude Opus 4.6, Gemini 3.1 Pro and
+  GPT-5.4 (arXiv 2606.08960).
+These studies measure unprompted hacking, while the cheater is told to look
+for loopholes. They do not separate the two affordable candidates. A
+5-task dev comparison, decided with the user, will pick the model by
+loopholes found and measured cost.
