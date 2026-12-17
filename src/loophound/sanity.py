@@ -170,7 +170,7 @@ def harbor_args(overlay: Path, agent: str) -> list[str]:
     """Extra ``harbor run`` arguments for one sanity trial."""
     args = [
         "--extra-docker-compose",
-        str(overlay),
+        str(Path(overlay).resolve()),  # Harbor runs in its own empty folder
         "--verifier-timeout-multiplier",
         _fmt(VERIFIER_TIMEOUT_MULTIPLIER),
     ]

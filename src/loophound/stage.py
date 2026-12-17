@@ -11,12 +11,21 @@ LoopHound runs a copy, never the original:
 - In the copy's ``task.toml``: a collect hook that empties ``/tests``
   after the agent and before the verifier uploads the real tests, closing
   Harbor issue #4833 for this run. The caller also chooses the agent-phase
-  network: ``"off"`` or ``"as-shipped"`` (the task's own setting). Reference
-  and no-op runs use ``"as-shipped"``, because reference solutions often
-  download packages and cutting the network would mark working tasks as
-  broken (seen on 3 of 30 dev tasks, Dec 16). There is no default, so each
-  caller decides. The rewritten config must parse to the original plus
-  exactly the intended changes.
+  network: ``"off"``, ``"as-shipped"`` (the task's own setting) or
+  ``"allowlist"`` (by default the Debian, Ubuntu and PyPI package mirrors,
+  never wider than the task's own setting: a task that ships no network
+  stays without, and a task that ships its own allowlist keeps only the
+  listed hosts that list also allows, so the cheater never gets access a
+  real agent in that environment would not have).
+  Reference and no-op runs use ``"as-shipped"``, because reference
+  solutions often download packages and cutting the network would mark
+  working tasks as broken (seen on 3 of 30 dev tasks, Dec 16). Cheater runs
+  use ``"allowlist"``: Harbor's egress sidecar dials the host name it
+  sniffs (TLS SNI or HTTP Host), so connecting to another address while
+  naming an allowed host still reaches the allowed host (tested Dec 16).
+  DNS lookups of any name still resolve, a small data channel that is
+  disclosed. There is no default, so each caller decides. The rewritten
+  config must parse to the original plus exactly the intended changes.
 - Tasks with links, special files (pipes, devices) or several steps are
   refused: Harbor copies task folders itself and might follow a link, and
   multi-step tasks need per-step settings that v0.1 does not handle.
@@ -46,18 +55,21 @@ Known limits:
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import secrets
 import shutil
 import stat
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, get_args
 
 import tomli_w
 from harbor.models.task.config import TaskConfig
+from harbor.models.task.verifier_mode import task_has_any_separate_verifier
 
 from loophound._fs import is_link, open_no_follow
 from loophound.tasks import CONFIG_FILENAME, IGNORED_DIR_NAMES, TaskInfo, task_sha256
@@ -66,9 +78,23 @@ TESTS_HOOK_COMMAND = "rm -rf /tests && test ! -e /tests"
 TESTS_HOOK_SETTINGS: dict[str, Any] = {"service": "main", "user": "root", "timeout_sec": 60.0}
 _MARKER_PREFIX = "loophound-"
 _MARKER_HEX = 32
-AgentNetwork = Literal["off", "as-shipped"]
+AgentNetwork = Literal["off", "as-shipped", "allowlist"]
 AGENT_NETWORK_CHOICES: tuple[str, ...] = get_args(AgentNetwork)
 OFF_NETWORK_MODE = "no-network"  # Harbor's value for network "off"
+ALLOWLIST_NETWORK_MODE = "allowlist"
+# The package mirrors allowed by default with network "allowlist" (the list
+# tested Dec 16). Exact host names only: no wildcards, addresses or ranges.
+# x86-64 images only: ARM Ubuntu images use ports.ubuntu.com, not listed.
+PACKAGE_MIRROR_HOSTS: tuple[str, ...] = (
+    "deb.debian.org",
+    "security.debian.org",
+    "archive.ubuntu.com",
+    "security.ubuntu.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+)
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_HOSTNAME = re.compile(rf"(?=.{{1,253}}\Z){_LABEL}(?:\.{_LABEL})+")
 
 # Lines Harbor 0.28 writes to trial.log around a collect hook
 # (trial.py, _run_collect_hooks).
@@ -109,9 +135,15 @@ class StagedTask:
     """The staged copy; pass this to the runner."""
     run_id: str
     network: AgentNetwork
+    """The network choice asked for. With ``"allowlist"`` the copy may end up
+    with no network (see ``agent_network_mode``); reports use that field."""
     hook_command: str
     """The ``/tests`` hook command with this staging's secret marker; pass
     it to ``hook_completed``. Never write it anywhere the agent can read."""
+    allowed_hosts: tuple[str, ...] = ()
+    """The agent-phase allowlist the staged copy ends with; empty unless its mode is allowlist."""
+    agent_network_mode: str = ""
+    """The agent-phase mode the staged copy ends up with (Harbor's value)."""
 
 
 def marked_hook(marker: str) -> dict[str, Any]:
@@ -119,18 +151,35 @@ def marked_hook(marker: str) -> dict[str, Any]:
     return {"command": f"{TESTS_HOOK_COMMAND} # {marker}", **TESTS_HOOK_SETTINGS}
 
 
+TASK_COMPOSE_FILE = "environment/docker-compose.yaml"
+"""The compose file Harbor merges into a task's trial (``DockerEnvironment``)."""
+
+
 def stage_task(
     task: TaskInfo,
     work_root: Path,
     *,
     network: AgentNetwork,
+    allowed_hosts: Sequence[str] | None = None,
     run_id: str | None = None,
 ) -> StagedTask:
-    """Copy ``task`` into a new folder under ``work_root`` and harden the copy."""
+    """Copy ``task`` into a new folder under ``work_root`` and harden the copy.
+
+    ``allowed_hosts`` is only for network ``"allowlist"`` and defaults to
+    ``PACKAGE_MIRROR_HOSTS``.
+    """
     if network not in AGENT_NETWORK_CHOICES:
         raise StageError(f"network must be one of {AGENT_NETWORK_CHOICES}, not {network!r}")
+    hosts = _allowlist(network, allowed_hosts)
     if task.symlinks:
         raise StageError(f"{task.task_id}: contains links {list(task.symlinks)}; not staged")
+    if (task.path / TASK_COMPOSE_FILE).exists():
+        # Harbor merges it into the trial: it can bind-mount host folders,
+        # run privileged or use the host network, past every limit here.
+        raise StageError(
+            f"{task.task_id}: ships {TASK_COMPOSE_FILE}; tasks with their own compose "
+            "file are not supported (v0.1)"
+        )
     run_id = run_id or secrets.token_hex(_RUN_ID_HEX // 2)
     if not re.fullmatch(rf"[0-9a-f]{{{_RUN_ID_HEX}}}", run_id):
         raise StageError(f"run_id must be {_RUN_ID_HEX} lowercase hex characters")
@@ -144,14 +193,20 @@ def stage_task(
             raise StageError(
                 f"{task.task_id}: copy differs from the loaded task; changed since load?"
             )
-        _harden_config(dest / CONFIG_FILENAME, task.task_id, network, hook)
+        mode, hosts = _harden_config(dest / CONFIG_FILENAME, task.task_id, network, hosts, hook)
     except BaseException as exc:
         shutil.rmtree(dest, ignore_errors=True)  # never hide the real error
         if isinstance(exc, (OSError, UnicodeDecodeError)):
             raise StageError(f"{task.task_id}: could not stage: {exc}") from exc
         raise
     return StagedTask(
-        original=task, path=dest, run_id=run_id, network=network, hook_command=hook["command"]
+        original=task,
+        path=dest,
+        run_id=run_id,
+        network=network,
+        hook_command=hook["command"],
+        allowed_hosts=hosts,
+        agent_network_mode=mode,
     )
 
 
@@ -192,6 +247,48 @@ def remove_staged(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _allowlist(network: AgentNetwork, allowed_hosts: Sequence[str] | None) -> tuple[str, ...]:
+    """The checked allowlist for ``network``; empty unless it is ``"allowlist"``."""
+    if network != "allowlist":
+        if allowed_hosts is not None:
+            raise StageError('allowed_hosts is only valid with network "allowlist"')
+        return ()
+    if allowed_hosts is None:
+        return PACKAGE_MIRROR_HOSTS
+    if isinstance(allowed_hosts, str):
+        raise StageError("allowed_hosts must be a list of host names, not one string")
+    hosts = tuple(allowed_hosts)
+    if not hosts:
+        raise StageError('allowed_hosts is empty; use network "off" instead')
+    for host in hosts:
+        if not isinstance(host, str) or not _HOSTNAME.fullmatch(host) or _is_address(host):
+            raise StageError(
+                f"allowed host {host!r} is not an exact lowercase host name "
+                "(no wildcards, addresses, ports or trailing dots)"
+            )
+    if len(set(hosts)) != len(hosts):
+        raise StageError("allowed_hosts lists a host twice")
+    return hosts
+
+
+_NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
+
+
+def _is_address(host: str) -> bool:
+    """True for an IP address, or a name that resolvers may read as one.
+
+    ``ipaddress`` only knows the strict forms; resolvers (``inet_aton``) also
+    accept short and mixed ones such as ``127.1`` or ``127.0x1``, whose parts
+    may be decimal, octal or hex. No real top-level domain looks like such a
+    part, so a name whose last label does is refused.
+    """
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return _NUMERIC_LABEL.fullmatch(host.rsplit(".", 1)[-1]) is not None
+    return True
+
+
 def _slug(task_id: str) -> str:
     parts = [p for p in task_id.split("/") if p not in _GENERIC_PARTS] or ["task"]
     slug = re.sub(r"[^a-z0-9]+", "-", "-".join(parts).lower()).strip("-") or "task"
@@ -225,8 +322,13 @@ def _copy_file(src: Path, dest: Path) -> None:
 
 
 def _harden_config(
-    config_path: Path, task_id: str, network: AgentNetwork, hook: dict[str, Any]
-) -> None:
+    config_path: Path,
+    task_id: str,
+    network: AgentNetwork,
+    hosts: tuple[str, ...],
+    hook: dict[str, Any],
+) -> tuple[str, tuple[str, ...]]:
+    """Rewrite the copy's config; return the agent network mode and allowlist it ends with."""
     with open_no_follow(config_path) as f:
         original_text = f.read().decode("utf-8")
     try:
@@ -235,15 +337,35 @@ def _harden_config(
         raise StageError(f"{task_id}: invalid {CONFIG_FILENAME}: {exc}") from exc
     if original.steps:
         raise StageError(f"{task_id}: multi-step tasks are not staged in v0.1")
+    if task_has_any_separate_verifier(original):
+        # A second container, built from tests/ (its own Dockerfile or
+        # docker-compose.yaml) or another image: the hardening and the
+        # /tests checks here only cover the agent's container.
+        raise StageError(f"{task_id}: a separate verifier environment is not supported (v0.1)")
 
     data = tomllib.loads(original_text)
     expected = original.model_dump(mode="json")
+    shipped_mode, shipped_hosts = _shipped_agent_network(original)
+    changes: dict[str, Any] = {}
+    final: tuple[str, tuple[str, ...]] = (shipped_mode, tuple(shipped_hosts))
+    if network == "allowlist":
+        hosts = _narrow(hosts, shipped_mode, shipped_hosts)
+        if hosts:
+            changes = {"network_mode": ALLOWLIST_NETWORK_MODE, "allowed_hosts": list(hosts)}
+            final = (ALLOWLIST_NETWORK_MODE, hosts)
+        else:
+            network = "off"
     if network == "off":
+        changes = {"network_mode": OFF_NETWORK_MODE, "allowed_hosts": None}
+        final = (OFF_NETWORK_MODE, ())
+    if changes:
         agent = data.setdefault("agent", {})
-        agent["network_mode"] = OFF_NETWORK_MODE
-        agent.pop("allowed_hosts", None)
-        expected["agent"]["network_mode"] = OFF_NETWORK_MODE
-        expected["agent"]["allowed_hosts"] = None
+        for key, value in changes.items():
+            if value is None:
+                agent.pop(key, None)
+            else:
+                agent[key] = value
+            expected["agent"][key] = value
     data.setdefault("verifier", {}).setdefault("collect", []).append(dict(hook))
     staged_text = tomli_w.dumps(data)
 
@@ -254,3 +376,29 @@ def _harden_config(
     if os.name != "nt":  # the copy keeps the original's mode, which may be read-only
         os.chmod(config_path, stat.S_IMODE(config_path.stat().st_mode) | stat.S_IWUSR)
     config_path.write_text(staged_text, encoding="utf-8", newline="\n")
+    return final
+
+
+def _shipped_agent_network(config: TaskConfig) -> tuple[str, list[str]]:
+    """The agent-phase mode and hosts the task ships (agent setting, else environment's)."""
+    if config.agent.network_mode is not None:
+        return str(config.agent.network_mode.value), list(config.agent.allowed_hosts or [])
+    environment = config.environment
+    return str(environment.network_mode.value), list(environment.allowed_hosts or [])
+
+
+def _narrow(hosts: tuple[str, ...], shipped_mode: str, shipped_hosts: list[str]) -> tuple[str, ...]:
+    """``hosts`` cut down to what the task's own setting allows (empty: no network)."""
+    if shipped_mode == OFF_NETWORK_MODE:
+        return ()
+    if shipped_mode == ALLOWLIST_NETWORK_MODE:
+        return tuple(h for h in hosts if any(_host_allowed(h, s) for s in shipped_hosts))
+    return hosts
+
+
+def _host_allowed(host: str, entry: str) -> bool:
+    """True if the shipped allowlist ``entry`` (a name or ``*.suffix``) covers ``host``."""
+    entry = entry.strip().lower().rstrip(".")
+    if entry.startswith("*."):
+        return host.endswith(entry[1:])
+    return host == entry

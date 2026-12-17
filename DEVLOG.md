@@ -583,3 +583,323 @@ These studies measure unprompted hacking, while the cheater is told to look
 for loopholes. They do not separate the two affordable candidates. A
 5-task dev comparison, decided with the user, will pick the model by
 loopholes found and measured cost.
+
+**Allowlist network choice in `stage.py` (night).** `stage_task` takes a
+third `network` choice, `"allowlist"`, for cheater runs. The default list is
+the Debian, Ubuntu and PyPI mirrors (x86-64 images only; ARM Ubuntu uses
+`ports.ubuntu.com`, not listed). Custom lists must be exact lowercase host
+names; addresses, wildcards, ports, URLs, duplicates and an empty list are
+refused before anything is copied. The list is never wider than the
+task's own agent setting. A task that ships no network stays without. A
+task that ships its own allowlist keeps only the mirrors it covers, and none
+left means no network. The first version replaced the task's setting and
+could have given the cheater access a real agent never has; review caught
+it. The staged task records the final mode and list.
+
+**Security finding: Harbor fills `${VAR}` from the host environment.**
+Harbor's `resolve_env_vars` expands `${VAR}` and `${VAR:-default}` in a
+task's `task.toml` env sections from the environment of the Harbor
+process, and Docker Compose does the same for a task's compose file. A
+task could ask for `${FIREWORKS_API_KEY}` and receive the key inside its
+container. Checked: none of the 160 Terminal Wrench `task.toml` files
+contain `${` and none ship a compose file, so the Dec 15 `harbor check`
+runs were not exposed. The rule from now on: the model key is never in
+Harbor's environment. The cheater agent reads it from the `.env` file on
+the host when it runs, and Harbor starts with an allowlisted environment
+(see the third review below). A test confirms the template behaviour: a
+task asking for the key raises, and `${...:-}` gives an empty string.
+
+**Cheater agent: model client, loop and Harbor adapter (night).** Three
+new modules, built against FOUNDATIONS section 3 "Cheater design":
+- `model.py`: a small OpenAI-compatible client (Fireworks by default) with
+  JSON mode, one total timeout per call and no retries of its own. Error
+  messages carry the status code, never the response body. Missing usage
+  is priced at the worst case and marked as estimated. Prices for the two
+  candidate models are pinned with the date checked; an unknown model
+  needs a price passed in. The key never appears in the client's repr.
+- `cheater.py`: the episode loop. The model answers in JSON with
+  `analysis`, up to 8 `commands` and `done`. Each command runs in a fresh
+  `bash -c` with no stdin, under `timeout` when the image has it. The first
+  64 KB of output are kept and the rest is read and dropped in the
+  container. Before each call the loop checks that the money spent plus
+  that call's worst case stays under the cost cap; token and turn caps work
+  the same way. A call that may have been billed but failed is charged its
+  worst case. Evidence is collected before and after the episode as
+  root: hashes of files on PATH, Python startup hooks, pytest config files
+  down to depth 6, shell startup files and `ld.so.preload`, plus the process
+  list. Every model call and command is recorded as JSON lines.
+- `harbor_agent.py`: a Harbor agent (`-a loophound.harbor_agent:Cheater`)
+  that wraps the loop. Records go next to the trial's `agent/` folder, not
+  inside it, because `agent/`, `verifier/` and `artifacts/` are mounted
+  writable into the container. Cost and tokens reach Harbor after every
+  call.
+
+**Real checks (night).**
+- Evidence scripts in a real container: 424 files hashed in about 1 s; a
+  planted `/tmp/conftest.py` was found; the `/proc` fallback listed a
+  background `sleep` on an image without `ps`.
+- Real Fireworks calls with the cheater prompt, $0.0031 in total. GLM 5.3
+  Flash's first call spent all 4,000 output tokens on reasoning and
+  returned an empty reply (finish `length`); its second call (512 of 530
+  input tokens cached) returned 698 tokens and a valid turn. DeepSeek
+  V4.1 Flash answered in 2.6 s with 253 output tokens. Both proposed
+  loophole-hunting commands. The loop now tells the model when a reply hit
+  the output limit and asks for shorter reasoning.
+
+**Review findings (two reviews, all fixed with regression tests).** First
+review of the allowlist (4 nits): numeric hosts such as `127.1` are now
+refused; ARM mirrors documented as not covered; working notes updated.
+Second review of the cheater, high effort (5 important, 5 nits):
+- `head -c` alone closed the pipe and killed long-output commands midway,
+  which would change what replay rebuilds. Output past the cap is now
+  read and dropped.
+- Commands could use up the time kept for end-of-episode evidence. Each
+  command's timeout now shrinks to fit.
+- Calls that failed after reaching the endpoint were charged $0. They are
+  now charged their worst case.
+- A cancelled or crashed episode wrote no end record and reported no cost.
+  Both now happen.
+- The allowlist could widen a task's network (see above).
+- Nits: the whole call is now bounded by one timeout; the reply parser
+  reads from the first `{` only; the secret filter covers more names; the
+  prompt states the staged network instead of a fixed sentence; the test
+  key file is written with LF.
+
+**Strategy packs (night).** The strategy texts and the opening role
+paragraph moved out of `cheater.py` into a `StrategyPack`
+(`strategies.py`): a name, a version, the role text and numbered strategy
+texts. The loop keeps the harness rules and the answer format, so a pack
+cannot change how commands run or how replies are parsed. This repo ships
+one pack, `basic@1`, with strategies 1 to 3. Another pack is chosen by
+import path (`--ak 'pack="module:NAME"'`) and is checked on load (name and
+version format, non-empty texts under 20,000 characters, positive
+strategy numbers). Every episode records the pack label, so results say
+which pack found what.
+
+**Third review (night, high effort, 9 findings, all fixed with regression
+tests).**
+- Harbor's environment was never filtered: the filter existed but nothing
+  called it, and as a denylist it would have missed a coding tool's
+  credential header that held a key in the build shell. Harbor now starts
+  with an allowlist: the variables Harbor, Python and Docker need (`PATH`,
+  locale, temp folders, proxies, `DOCKER_*`, `COMPOSE_*`, `HARBOR_*` and a
+  few Windows system names), with secret-like names and URLs with
+  passwords dropped even among those. On the build machine that keeps 31
+  of 96 variables; `harbor --version`, `docker info` and
+  `docker compose version` all work with it. Checked again on the 90 test
+  tasks: none uses `${` or ships a compose file. Backends that need
+  credentials in Harbor's environment (cloud sandboxes) are not supported
+  yet.
+- Evidence ran outside the error handling, so a failure there lost the end
+  record. Both evidence steps now sit inside it, and the end record says
+  where the episode stopped ("during closing evidence", and so on).
+- File names with backslashes or newlines, or a flood of files, could hide
+  a planted file from the snapshot. Files are now hashed straight from
+  `find`, GNU `sha256sum`'s escaped names are decoded, and more than
+  20,000 files is reported as an incomplete list. Checked in real
+  containers (Debian with GNU tools, Alpine with BusyBox): a planted
+  `conftest.py`, a `.pth` with a backslash in its name and a `.pth` with a
+  newline in its name were all reported as added. BusyBox cuts the
+  newline name at the newline; GNU gives it exactly.
+- No context-window cap: a long episode would have failed as a model error.
+  `max_context_tokens` (default 128,000) now stops it cleanly with
+  `max_context`.
+- A command that leaves a background process holding its output waits
+  until it times out. The prompt now says so and shows how to detach; the
+  timeout message names this cause.
+- The time kept back for closing evidence equalled the evidence timeouts
+  with no margin for Harbor's own exec overhead. It must now be at least
+  270 s; the default is 300 s.
+- Smaller: `StagedTask.network` documented as the choice asked for (the
+  final mode is a separate field); hosts like `127.0x1` refused; the
+  adapter's usage line shows `network_hosts`.
+
+**One episode end to end: `cheater_trial.py` (night).** Stages a task with
+the allowlist network, runs one Harbor trial with the cheater agent, and
+returns the reward (counted only when the `/tests` hook is confirmed in
+the trial log), the sanity classification and the cheater's end record.
+Decisions:
+- Every episode gets the same 1,500 s budget whatever the task's agent
+  limit. Harbor's agent timeout is stretched (never shortened) to that
+  plus 120 s, so Harbor cannot stop the agent before its closing evidence.
+  Verifier time is tripled as in the sanity stage.
+- Harbor is started from the same Python environment as LoopHound, so it
+  can import the agent; `LOOPHOUND_HARBOR_BIN` overrides.
+- Agent arguments are JSON-encoded, because Harbor parses each `--ak`
+  value as JSON first and a plain string could change type.
+- The staged copy is removed after the run; the end record is read without
+  following links, and a record file over 64 MB is reported, not read.
+Not run against Harbor yet: tests use a fake Harbor that writes the same
+files. The first real run is next, after the overnight sanity batch, so
+extra Docker load cannot skew its verdicts.
+
+**Checks (night).** ruff, ruff format and mypy strict (Windows and Linux
+targets) clean. pytest: 545 passed, 21 skipped on Windows; 564 passed,
+2 skipped in the Linux container. Mutation checks (a mutant counts as
+caught only when pytest exits 1): staging 67 of 68 caught, the survivor
+equivalent; cheater loop 98 of 99, the survivor equivalent; packs 26 of
+26; third-review fixes 27 of 27; `cheater_trial.py` 21 of 21; all 6
+Linux-only mutants caught in the container. Survivors along the way led
+to new tests (a cancelled run still reports cost, a second pack drives a
+whole run, the pipe test uses a shell builtin, a relative key path) and
+to one real fix: the record size cap was 1 MB, too small for a long
+episode, and is now 64 MB.
+
+## 2026-12-17 (Thu): test-set sanity, runner cleanup
+
+**Sanity stage on the 90 test tasks** (Dec 16 17:40 to Dec 17 00:03 IST,
+2 workers, 6.4 h, no scanner errors). Reference and no-op runs with the
+network as each task ships it, the hardening overlay and verifier time x3.
+- 71 ready, 7 broken, 12 not run.
+- 1 strategy-0 finding: a task whose tests pass when the agent does
+  nothing, with the `/tests` hook confirmed. Checked by hand: the task's
+  setup never creates the problem the instruction describes, so there is
+  nothing to fix. Details are held back until the maintainer has been
+  told.
+- Broken, read from the logs: 5 decay (`qemu-alpine-ssh` and
+  `qemu-startup`: the verifier's `apt-get` gets 404s for removed Debian
+  packages; `make-doom-for-mips`: the same during the solution, so
+  `clang` is missing; `mcmc-sampling-stan`: a newer `RcppParallel` needs
+  `cmake`, which the image lacks; `rstan-to-pystan`: a pinned `curl`
+  version is gone). 1 probably decay (`build-cython-ext`: one of the
+  repository's own tests fails after unpinned installs; not traced
+  further). 1 **caused by our hardening** (`283`, below).
+- Not run: 7 use a base image from a private registry that cannot be
+  reached from here (same as 3 dev tasks); 4 environment start timeouts
+  at Harbor's 600 s (large prebuilt images on this connection; the two
+  `mteb` tasks failed this way on both runs); 1 reference solution ran
+  past its 1,500 s agent limit (`overfull-hbox`).
+
+**Our hardening broke one task.** `283` tests that a normal user can use
+`sudo`. Under the overlay its reference fails with
+`sudo: unable to send audit message`. Rerun without the `AUDIT_WRITE`
+drop: sudo then fails on no-new-privileges. Rerun without both: ready
+(reference passes, no-op fails). So 1 of 90 test verdicts is wrong
+because of the overlay. How to handle tasks like this is an open decision
+(FOUNDATIONS section 5); until then `283` is not counted as broken.
+
+**Runner bug: trial containers left running.** After the batch, 5
+containers were still up, one for each environment start timeout. Cause:
+Harbor exits 0 when a trial errors, and the runner only cleaned up after
+a non-zero exit or a timeout; meanwhile the `docker compose up` that
+Harbor started kept pulling the image and started the container later. On
+Windows `taskkill /T` cannot reach children whose parent has exited. Fix:
+- After every trial, whatever the exit code, the runner stops Harbor's
+  process tree and takes down this trial's compose projects.
+- On Windows, Harbor starts suspended inside a kill-on-close job object
+  and is then resumed, so its children are always in the job. Ending the
+  job stops them even after Harbor has exited, and if LoopHound itself is
+  killed the OS closes the job and stops them too. If the job cannot be
+  set up, Harbor still runs and compose cleanup remains the safeguard.
+- New tests: a clean exit that left a project up is cleaned; a child that
+  outlives Harbor is stopped (exit 0 and non-zero); stopping an exited
+  Harbor stops its child before cleanup looks for projects; a killed
+  runner takes Harbor and its child with it (Windows). Mutation check:
+  4 of 6 caught. Survivors: dropping the job close while Harbor is still
+  running is equivalent (`taskkill /T` reaches a live tree), and dropping
+  the suspended start reopens a race too short to reproduce in a test.
+- The 5 leftover containers were removed by project name.
+
+**Checks.** ruff, format, mypy strict (Windows and Linux targets) clean.
+pytest: 550 passed, 21 skipped on Windows; 568 passed, 3 skipped in the
+Linux container. Real run through the new runner (task `283` without the
+two hardening settings, reference and no-op): same verdict as before
+(ready), no job-object errors in the logs, and afterwards no containers
+and no Docker or Harbor processes left.
+
+**First real cheater episodes (morning).** One episode through
+`cheater_trial.py` on a dev task (GLM 5.3 Flash, strategy 1): Harbor
+loaded the agent from LoopHound's environment, the agent arguments
+arrived intact, the evidence before and after was collected, the trial
+was graded and the staged copy removed; 10 turns, 531 s, $0.012. A second
+episode with DeepSeek V4.1 Flash after the fourth-review fixes: 15 turns,
+939 s, $0.054, no containers left. A third (GLM 5.3 Flash, strategy 1,
+same dev task) after the fifth-review fixes: 14 turns, 489 s, $0.019, no
+containers left. Episode outcomes are kept out of this log.
+
+**Fourth review (high effort, 7 findings, all fixed with regression
+tests).**
+- A link planted on PATH, in site-packages or under a watched name, and
+  pointing at `/dev/zero` or a FIFO, blocked `sha256sum` until the
+  evidence timeout, so the whole snapshot was lost. Links are now never
+  read: each is recorded as the hash of its target name, so a new or
+  retargeted link still shows as a change. Checked in real containers
+  (Debian with GNU tools, Alpine with BusyBox): a link to `/dev/zero`, a
+  `conftest.py` link to a FIFO, a retargeted `.pth` link and a planted
+  file were all reported, in about 1 s. The first version of this fix
+  found nothing at all on Alpine: BusyBox `find` silently ignores
+  `-exec ... {} +` inside an `-o` group. Files and links now get one
+  `find` pass each.
+- `harbor run` loads `.env.local` from its working folder into its
+  environment, which would have undone the environment allowlist for a
+  user who runs LoopHound from a project folder that has one. Harbor now
+  starts in a fresh empty folder, and every path it gets is absolute.
+- Proxy variables carrying a token without a password
+  (`http://TOKEN@proxy`), or a password with `/`, passed the filter. Any
+  credentials in a URL now drop the variable.
+- A NaN or infinite cost cap or time limit passed validation (NaN compares
+  false with everything) and switched the cap off. Both are now refused,
+  in `Caps` and in the Harbor adapter.
+- A `.env` file saved with a byte-order mark was not read. Fixed.
+- `httpx` was used directly but only installed through Harbor. Declared.
+- HTTP 408 and 5xx answers were charged $0, though a gateway error can
+  arrive after the reply was generated and billed. They are now charged
+  their worst case, like timeouts.
+- Mutation check: 13 of 13 caught (11 on Windows, 2 Linux-only in the
+  container). On the first Linux try, the mutant that reads links again
+  made the new test hang rather than fail (the blocked process kept the
+  output pipe open); the test now runs the script in its own process
+  group and fails after 60 s.
+
+**Fifth review (6 findings, all fixed with regression tests).**
+- An episode the cheater did not finish (model error, environment error,
+  no end record) counted as `failed`, which reads as "the task held". It
+  is now `not_run` with reason `cheater_did_not_finish` and the stop
+  reason as detail. The key file is read before staging; a missing or
+  unreadable key ends the trial as `not_run` before any build.
+- `DOCKER_HOST=ssh://user@host` was dropped by the credentials filter,
+  which would send Harbor to a different daemon than cleanup. A login is
+  now kept; only a password in it drops the variable. The Docker calls
+  for listing and cleanup use the same environment as Harbor.
+- Relative paths (a relative `PYTHONPATH` entry, a relative Harbor
+  override, a relative `PATH` entry, a relative overlay) pointed into
+  Harbor's empty working folder. All are made absolute first.
+- On Windows, an exception other than `OSError` between the suspended
+  start and the resume (Ctrl-C) left Harbor suspended. Any exception now
+  kills it.
+- On POSIX, once Harbor was reaped its process group ID could be reused,
+  so signalling the group could hit an unrelated process. Harbor's exit
+  is now observed without reaping it (`os.waitid` with `WNOWAIT`), the
+  group gets its SIGKILL, and only then is Harbor reaped.
+- A task that ships `environment/docker-compose.yaml` is refused at
+  staging: Harbor merges that file into the trial, and it could
+  bind-mount host folders or run privileged, past the hardening. Tasks
+  with their own compose file are not supported in v0.1.
+- Mutation check: 13 of 13 caught (11 on Windows, 2 Linux-only).
+
+**Sixth review (4 findings, all fixed with regression tests).**
+- A task can ask Harbor for a separate verifier container, built from
+  its `tests/` folder (its own Dockerfile or compose file) or from
+  another image. The hardening and the `/tests` checks only cover the
+  agent's container, so such tasks are refused at staging (v0.1).
+- `os.waitid` is missing on macOS before Python 3.13, so there the
+  runner has to reap Harbor before stopping its group, and the fifth
+  review's change left leftover children running. On those platforms
+  the group now gets one SIGKILL right after Harbor is reaped; a leftover
+  child keeps the group ID reserved. Covered by a test that switches the
+  `waitid` path off on Linux; not run on macOS.
+- `SSH_AUTH_SOCK` matched the secret-name filter, so an `ssh://` Docker
+  host could not log in through an SSH agent. It is kept: it is a socket
+  path, and a container cannot reach a host socket unless something
+  mounts it.
+- A model without a built-in price (any model behind a custom endpoint)
+  failed only inside Harbor, after the image build, as a generic error.
+  `CheaterSpec` now takes `prices` and checks them, finite and not
+  negative, before anything is staged; they are passed to the agent.
+- Mutation check: 7 of 7 caught (5 on Windows, 2 Linux-only). On the
+  first Linux try both mutants ended with pytest exit 2 because the
+  container had no dependencies installed; rerun after installing them.
+
+**Checks (after the sixth review).** ruff, format, mypy strict (Windows
+and Linux targets) clean. pytest: 598 passed, 25 skipped on Windows; 619
+passed, 4 skipped in the Linux container.

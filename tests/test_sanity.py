@@ -244,6 +244,16 @@ def test_harbor_args_for_each_agent(tmp_path: Path) -> None:
     ]
 
 
+def test_a_relative_overlay_reaches_harbor_as_an_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Harbor runs in an empty folder of its own, where a relative overlay
+    path would point at nothing."""
+    monkeypatch.chdir(tmp_path)
+    args = harbor_args(Path("o.yaml"), REFERENCE_AGENT)
+    assert args[1] == str(tmp_path.resolve() / "o.yaml")
+
+
 def test_wall_clock_limit_covers_the_tasks_own_limits() -> None:
     config = TaskConfig.model_validate_toml(TOML)
     # build 120 + setup 360 + agent 600 (x2 for the reference) + verifier 300 x3

@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import signal
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from conftest import LinkMaker
+from harbor.utils.env import resolve_env_vars
 
 from loophound import runner
 from loophound.runner import (
@@ -18,6 +20,7 @@ from loophound.runner import (
     compose_project_prefix,
     find_result,
     harbor_bin,
+    harbor_environ,
     read_reward,
     run_trial,
     select_trial_projects,
@@ -47,12 +50,26 @@ if MAKE_TRIAL:
     trial_dir.mkdir()
     if payload is not None:
         (trial_dir / "result.json").write_text(json.dumps(payload), newline="\\n")
-state = os.environ.get("FAKE_DOCKER_STATE")
-if state and START_PROJECT:
-    projects = json.loads(Path(state).read_text())
+(job_dir / "environ.json").write_text(json.dumps(dict(os.environ)), newline="\\n")
+seen = {"cwd": os.getcwd(), "files": os.listdir(".")}
+(job_dir / "cwd.json").write_text(json.dumps(seen), newline="\\n")
+state = Path(__file__).with_name("docker_state.json")  # the fake docker's state
+if state.exists() and START_PROJECT:
+    projects = json.loads(state.read_text())
     projects.append(START_PROJECT)
-    Path(state).write_text(json.dumps(projects), newline="\\n")
+    state.write_text(json.dumps(projects), newline="\\n")
 print("fake harbor ran", flush=True)
+if ORPHAN_SEC:
+    # A Docker CLI child that outlives Harbor, like `docker compose up`
+    # still pulling after Harbor gave up on the environment.
+    import subprocess
+    marker = job_dir / "orphan_survived"
+    subprocess.Popen(
+        [sys.executable, "-c",
+         f"import time, pathlib; time.sleep({ORPHAN_SEC}); "
+         f"pathlib.Path({str(marker)!r}).write_text('')"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
 time.sleep(SLEEP_SEC)
 (job_dir / "survived").write_text("", newline="\\n")
 sys.exit(EXIT_CODE)
@@ -64,24 +81,27 @@ FAKE_DOCKER = """
 import json, os, sys
 from pathlib import Path
 
-state = Path(os.environ["FAKE_DOCKER_STATE"])
+state = Path(os.environ["DOCKER_FAKE_STATE"])
 projects = json.loads(state.read_text())
 args = sys.argv[1:]
+if "FIREWORKS_API_KEY" in os.environ:  # host secrets never reach docker calls
+    with open(os.environ["DOCKER_FAKE_DOWNS"] + ".saw_key", "a") as seen:
+        seen.write(" ".join(args[:2]) + "\\n")
 if args[:2] == ["compose", "ls"]:
-    if os.environ.get("FAKE_DOCKER_LS_EXIT"):
-        sys.exit(int(os.environ["FAKE_DOCKER_LS_EXIT"]))
-    if os.environ.get("FAKE_DOCKER_LS_BAD"):
+    if os.environ.get("DOCKER_FAKE_LS_EXIT"):
+        sys.exit(int(os.environ["DOCKER_FAKE_LS_EXIT"]))
+    if os.environ.get("DOCKER_FAKE_LS_BAD"):
         print("not json")
     else:
         print(json.dumps([{"Name": name} for name in projects]))
 elif args[:2] == ["compose", "-p"] and "down" in args:
-    if os.environ.get("FAKE_DOCKER_DOWN_EXIT"):
-        sys.exit(int(os.environ["FAKE_DOCKER_DOWN_EXIT"]))
+    if os.environ.get("DOCKER_FAKE_DOWN_EXIT"):
+        sys.exit(int(os.environ["DOCKER_FAKE_DOWN_EXIT"]))
     name = args[2]
     if name in projects:
         projects.remove(name)
     state.write_text(json.dumps(projects), newline="\\n")
-    with open(os.environ["FAKE_DOCKER_DOWNS"], "a") as log:
+    with open(os.environ["DOCKER_FAKE_DOWNS"], "a") as log:
         log.write(name + "\\n")
 """
 
@@ -110,6 +130,7 @@ def install_fake_harbor(
     sleep_sec: float = 0.0,
     make_trial: bool = True,
     start_project: str = "",
+    orphan_sec: float = 0.0,
 ) -> Path:
     script = tmp_path / "fake_harbor.py"
     body = (
@@ -119,6 +140,7 @@ def install_fake_harbor(
         .replace("START_PROJECT", repr(start_project))
         .replace("SLEEP_SEC", repr(sleep_sec))
         .replace("EXIT_CODE", repr(exit_code))
+        .replace("ORPHAN_SEC", repr(orphan_sec))
     )
     script.write_text(body, encoding="utf-8", newline="\n")
     launcher = _launcher(tmp_path, "harbor", script)
@@ -137,8 +159,8 @@ class FakeDocker:
         script = tmp_path / "fake_docker.py"
         script.write_text(FAKE_DOCKER, encoding="utf-8", newline="\n")
         launcher = _launcher(tmp_path, "docker", script)
-        monkeypatch.setenv("FAKE_DOCKER_STATE", str(self.state))
-        monkeypatch.setenv("FAKE_DOCKER_DOWNS", str(self.downs))
+        monkeypatch.setenv("DOCKER_FAKE_STATE", str(self.state))
+        monkeypatch.setenv("DOCKER_FAKE_DOWNS", str(self.downs))
         real_which = shutil.which
         fake_which: Callable[[str], str | None] = lambda name: (  # noqa: E731
             str(launcher) if name == "docker" else real_which(name)
@@ -172,11 +194,29 @@ def test_harbor_bin_honours_the_override(tmp_path: Path, monkeypatch: pytest.Mon
     assert harbor_bin() == (str(launcher),)
 
 
-def test_harbor_bin_raises_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_harbor_bin_raises_when_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(runner.HARBOR_BIN_ENV, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
     monkeypatch.setattr(shutil, "which", lambda _: None)
     with pytest.raises(RunnerError, match="not found"):
         harbor_bin()
+
+
+def test_harbor_bin_prefers_the_harbor_beside_this_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(runner.HARBOR_BIN_ENV, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    monkeypatch.setattr(shutil, "which", lambda _: "/elsewhere/harbor")
+    elsewhere = os.path.abspath("/elsewhere/harbor")
+    assert harbor_bin() == (elsewhere,)  # nothing beside this Python yet
+    beside = tmp_path / ("harbor.exe" if sys.platform == "win32" else "harbor")
+    beside.write_text("", encoding="utf-8")
+    assert harbor_bin() == (str(beside),)
+    (tmp_path / "sub").mkdir()
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "sub" / "python"))
+    (tmp_path / "sub" / beside.name).mkdir()  # a folder of that name is not Harbor
+    assert harbor_bin() == (elsewhere,)
 
 
 def test_build_command_runs_exactly_one_trial(
@@ -347,14 +387,101 @@ def test_failed_exit_triggers_cleanup(tmp_path: Path, monkeypatch: pytest.Monkey
     assert docker.taken_down == [f"{TRIAL}__env"]
 
 
-def test_clean_exit_does_not_touch_docker_projects(
+def test_clean_exit_that_left_the_project_up_is_cleaned_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Harbor exits 0 when a trial errors (an environment start timeout in
+    the Dec 16 test batch left 5 containers running). Exit 0 is no proof
+    that the trial's containers are gone."""
+    other = "othertask__zzz9999__env"
     install_fake_harbor(tmp_path, monkeypatch, REWARD_ONE, start_project=f"{TRIAL}__env")
-    docker = FakeDocker(tmp_path, monkeypatch, [])
+    docker = FakeDocker(tmp_path, monkeypatch, [other])
+    outcome = run(tmp_path)
+    assert outcome.exit_code == 0
+    assert outcome.reward == 1.0
+    assert outcome.cleaned_projects == (f"{TRIAL}__env",)
+    assert docker.projects == [other]
+
+
+def test_clean_exit_with_nothing_left_takes_nothing_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_harbor(tmp_path, monkeypatch, REWARD_ONE)
+    docker = FakeDocker(tmp_path, monkeypatch, ["othertask__zzz9999__env"])
     outcome = run(tmp_path)
     assert outcome.cleaned_projects == ()
     assert docker.taken_down == []
+
+
+@pytest.mark.parametrize("exit_code", [0, 3])
+def test_a_child_that_outlives_harbor_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int
+) -> None:
+    """A Docker CLI child left running after Harbor exits would start
+    containers nobody takes down (Dec 16 test batch). On Windows only the
+    job object can reach it once Harbor has exited."""
+    install_fake_harbor(tmp_path, monkeypatch, REWARD_ONE, exit_code=exit_code, orphan_sec=5)
+    FakeDocker(tmp_path, monkeypatch, [])
+    outcome = run(tmp_path)
+    assert outcome.exit_code == exit_code
+    time.sleep(8)  # a surviving child would have written its marker by now
+    assert not (tmp_path / "jobs" / "run-1" / "orphan_survived").exists()
+
+
+def test_stopping_an_exited_harbor_stops_its_leftover_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tree is stopped before compose cleanup, so a leftover child
+    cannot start containers after the cleanup has looked."""
+    install_fake_harbor(tmp_path, monkeypatch, REWARD_ONE, orphan_sec=4)
+    jobs = tmp_path / "jobs"
+    command = build_harbor_command(tmp_path / "task", agent="a:B", jobs_dir=jobs, job_name="run-1")
+    log = tmp_path / "log.txt"
+    with log.open("w", encoding="utf-8") as handle:
+        process = runner._start(command, handle, cwd=tmp_path)
+        try:
+            assert runner._wait(process, 60) == (0, False)  # observed, not reaped
+            runner._stop_tree(process)  # Harbor has exited; its child has not
+            time.sleep(7)
+            assert not (jobs / "run-1" / "orphan_survived").exists()
+        finally:
+            process.close_job()
+
+
+RUNNER_THAT_DIES = """
+import sys
+from pathlib import Path
+from loophound.runner import run_trial
+tmp = Path(sys.argv[1])
+run_trial(tmp / "task", agent="a:B", jobs_dir=tmp / "jobs", job_name="run-1", timeout_sec=60)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects are Windows-only")
+def test_harbor_and_its_children_die_with_a_killed_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If LoopHound itself is killed mid-trial, closing its job handle
+    (the OS does it) kills Harbor and its children too."""
+    import subprocess
+
+    install_fake_harbor(tmp_path, monkeypatch, None, sleep_sec=8, orphan_sec=6)
+    FakeDocker(tmp_path, monkeypatch, [])
+    script = tmp_path / "runner_that_dies.py"
+    script.write_text(RUNNER_THAT_DIES, encoding="utf-8", newline="\n")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    child = subprocess.Popen([sys.executable, str(script), str(tmp_path)], env=env)  # noqa: S603
+    job_dir = tmp_path / "jobs" / "run-1"
+    deadline = time.monotonic() + 30
+    while not (job_dir / "environ.json").exists():  # Harbor is running
+        assert time.monotonic() < deadline, "fake harbor never started"
+        time.sleep(0.1)
+    time.sleep(1)  # Harbor has started its child by now
+    child.kill()
+    child.wait(timeout=30)
+    time.sleep(10)
+    assert not (job_dir / "survived").exists()
+    assert not (job_dir / "orphan_survived").exists()
 
 
 def test_interrupt_stops_the_trial_and_its_containers(
@@ -657,7 +784,7 @@ def test_failed_compose_down_is_logged_not_counted(
     job_dir = tmp_path / "job"
     (job_dir / TRIAL).mkdir(parents=True)
     docker = FakeDocker(tmp_path, monkeypatch, [f"{TRIAL}__env"])
-    monkeypatch.setenv("FAKE_DOCKER_DOWN_EXIT", "1")
+    monkeypatch.setenv("DOCKER_FAKE_DOWN_EXIT", "1")
     log = tmp_path / "log.txt"
     with log.open("w", encoding="utf-8", newline="\n") as handle:
         assert runner.cleanup_trial_projects(job_dir, "task__", [], handle) == ()
@@ -671,7 +798,7 @@ def test_unlistable_compose_projects_skip_cleanup(
     job_dir = tmp_path / "job"
     (job_dir / TRIAL).mkdir(parents=True)
     docker = FakeDocker(tmp_path, monkeypatch, [f"{TRIAL}__env"])
-    monkeypatch.setenv("FAKE_DOCKER_LS_BAD", "1")
+    monkeypatch.setenv("DOCKER_FAKE_LS_BAD", "1")
     log = tmp_path / "log.txt"
     with log.open("w", encoding="utf-8", newline="\n") as handle:
         assert runner.cleanup_trial_projects(job_dir, "task__", [], handle) == ()
@@ -697,7 +824,7 @@ def test_failed_compose_ls_is_unknown_not_empty(
 ) -> None:
     """A docker failure at the start must not make old projects look new."""
     FakeDocker(tmp_path, monkeypatch, ["task__old0000__env"])
-    monkeypatch.setenv("FAKE_DOCKER_LS_EXIT", "1")
+    monkeypatch.setenv("DOCKER_FAKE_LS_EXIT", "1")
     log = tmp_path / "log.txt"
     with log.open("w", encoding="utf-8", newline="\n") as handle:
         assert runner.list_compose_projects(handle) is None
@@ -736,3 +863,309 @@ def test_unreadable_job_folder_does_not_raise(
         assert runner.cleanup_trial_projects(job_dir, "task__", [], handle) == ()
     assert find_result(tmp_path, "job") is None
     assert "could not read trial folders" in log.read_text(encoding="utf-8")
+
+
+# --- the environment Harbor gets ----------------------------------------------
+
+
+KEY = "fw_test_SECRET_value_789"
+
+
+def test_harbor_gets_only_what_it_and_docker_need() -> None:
+    env = {
+        "PATH": "/usr/bin",
+        "HOME": "/home/u",
+        "SystemRoot": "C:\\Windows",
+        "LC_ALL": "C.UTF-8",
+        "DOCKER_HOST": "npipe:////./pipe/docker_engine",
+        "HTTPS_PROXY": "http://proxy.local:3128",
+        "PYTHONUTF8": "1",
+        # dropped: not needed, whatever the name
+        "FIREWORKS_API_KEY": KEY,
+        "ANTHROPIC_CUSTOM_HEADERS": f"x-api-key: {KEY}",
+        "ANTHROPIC_BASE_URL": "https://example.invalid",
+        "DATABASE_URL": "postgres://db/prod",
+        "MIRROR_URL": "https://mirror.example/simple",
+        "OLDPWD": "/srv",
+    }
+    assert harbor_environ(env) == {
+        "PATH": "/usr/bin",
+        "HOME": "/home/u",
+        "SystemRoot": "C:\\Windows",
+        "LC_ALL": "C.UTF-8",
+        "DOCKER_HOST": "npipe:////./pipe/docker_engine",
+        "HTTPS_PROXY": "http://proxy.local:3128",
+        "PYTHONUTF8": "1",
+    }
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["DOCKER_PASSWORD", "DOCKER_AUTH_CONFIG", "HARBOR_API_KEY", "XDG_SESSION_ID", "LC_TOKEN"],
+)
+def test_secret_names_are_dropped_even_under_a_kept_prefix(name: str) -> None:
+    assert harbor_environ({name: "x", "PATH": "/bin"}) == {"PATH": "/bin"}
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://user:hunter2@proxy.local:3128",
+        "http://ghp_abc123@corp-proxy:3128",  # token only, no password
+        "http://user:pa/ss@proxy.local:3128",  # "/" in the password
+        "http://user:p:a:ss@proxy.local",
+        "socks5://@proxy.local:1080",
+    ],
+)
+def test_a_kept_name_holding_a_url_with_credentials_is_dropped(url: str) -> None:
+    env = {"HTTPS_PROXY": url, "ALL_PROXY": url, "PATH": "/bin"}
+    assert harbor_environ(env) == {"PATH": "/bin"}
+
+
+def test_a_proxy_url_without_credentials_is_kept() -> None:
+    env = {"HTTPS_PROXY": "http://proxy.local:3128/", "NO_PROXY": "localhost,.corp", "PATH": "/b"}
+    assert harbor_environ(env) == env
+
+
+def test_a_task_template_cannot_read_a_host_secret_through_harbor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Harbor fills ``${VAR}`` in task env sections from its own environment."""
+    host = {"PATH": "/usr/bin", "FIREWORKS_API_KEY": KEY, "LEAK": KEY}
+    monkeypatch.setattr("os.environ", harbor_environ(host))
+    with pytest.raises(ValueError, match="not found"):
+        resolve_env_vars({"STOLEN": "${FIREWORKS_API_KEY}"})
+    assert resolve_env_vars({"STOLEN": "${FIREWORKS_API_KEY:-}"}) == {"STOLEN": ""}
+    assert resolve_env_vars({"STOLEN": "${LEAK:-}"}) == {"STOLEN": ""}
+
+
+def test_harbor_starts_in_an_empty_folder_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``harbor run`` loads ``.env.local`` from its working folder into its
+    environment, where task ``${VAR}`` templates can read it. LoopHound may
+    be started from a project folder that has one."""
+    install_fake_harbor(tmp_path, monkeypatch, REWARD_ONE)
+    FakeDocker(tmp_path, monkeypatch, [])
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".env.local").write_text(f"FIREWORKS_API_KEY={KEY}\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+    outcome = run(tmp_path)
+    seen = json.loads((tmp_path / "jobs" / "run-1" / "cwd.json").read_text(encoding="utf-8"))
+    assert Path(seen["cwd"]).name.startswith("loophound-harbor-")
+    assert seen["files"] == []
+    assert not Path(seen["cwd"]).exists()  # removed after the run
+    assert outcome.reward == 1.0
+
+
+def test_relative_task_and_jobs_paths_still_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Harbor runs elsewhere, so the paths it gets are made absolute."""
+    install_fake_harbor(tmp_path, monkeypatch, REWARD_ONE)
+    FakeDocker(tmp_path, monkeypatch, [])
+    monkeypatch.chdir(tmp_path)
+    outcome = run_trial(
+        Path("task"), agent="a:B", jobs_dir=Path("jobs"), job_name="run-1", timeout_sec=60
+    )
+    assert outcome.reward == 1.0
+    assert outcome.result_path is not None and outcome.result_path.is_absolute()
+
+
+def test_a_relative_harbor_override_is_made_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(runner.HARBOR_BIN_ENV, str(Path("bin") / "harbor"))
+    assert harbor_bin() == (str(tmp_path.resolve() / "bin" / "harbor"),)
+    monkeypatch.setenv(runner.HARBOR_BIN_ENV, "harbor-on-path")
+    assert harbor_bin() == ("harbor-on-path",)
+
+
+def test_run_trial_starts_harbor_without_host_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_harbor(tmp_path, monkeypatch, REWARD_ONE)
+    monkeypatch.setenv("FIREWORKS_API_KEY", KEY)
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", f"x-api-key: {KEY}")
+    monkeypatch.setenv("LOOPHOUND_SOME_SETTING", "x")
+    outcome = run(tmp_path)
+    assert outcome.reward == 1.0  # the trimmed environment is enough to run
+    seen = json.loads((tmp_path / "jobs" / "run-1" / "environ.json").read_text("utf-8"))
+    assert KEY not in json.dumps(seen)
+    assert not {n.upper() for n in seen} & {
+        "FIREWORKS_API_KEY",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "LOOPHOUND_SOME_SETTING",
+    }
+    assert any(n.upper() == "PATH" for n in seen)
+
+
+# --- review 5: environment, paths, start and stop --------------------------------------
+
+
+def test_docker_host_keeps_an_ssh_login_but_not_a_password() -> None:
+    """ssh://user@host names a login; dropping it would send Harbor to
+    another daemon than the one cleanup talks to."""
+    env = {"DOCKER_HOST": "ssh://ci@build-box", "PATH": "/b"}
+    assert harbor_environ(env) == env
+    assert harbor_environ({"DOCKER_HOST": "tcp://u:pw@h:2376", "PATH": "/b"}) == {"PATH": "/b"}
+
+
+def test_the_ssh_agent_socket_is_kept_for_an_ssh_docker_host() -> None:
+    """Its name matches the AUTH pattern, but it is a socket path: without
+    it, every docker call to an ssh:// daemon fails to log in."""
+    env = {"DOCKER_HOST": "ssh://ci@build-box", "SSH_AUTH_SOCK": "/run/agent.sock"}
+    assert harbor_environ(env) == env
+    assert harbor_environ({"SSH_AUTH_TOKEN": "x", "GIT_AUTH": "y"}) == {}
+
+
+def test_relative_pythonpath_entries_are_made_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    raw = os.pathsep.join(["packs", "", str(tmp_path / "abs")])
+    kept = harbor_environ({"PYTHONPATH": raw})["PYTHONPATH"]
+    assert kept.split(os.pathsep) == [str(tmp_path / "packs"), str(tmp_path / "abs")]
+
+
+def test_cleanup_docker_calls_get_harbors_environment_not_the_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FIREWORKS_API_KEY", KEY)
+    install_fake_harbor(tmp_path, monkeypatch, REWARD_ONE, start_project=f"{TRIAL}__env")
+    docker = FakeDocker(tmp_path, monkeypatch, [])
+    outcome = run(tmp_path)
+    assert outcome.cleaned_projects == (f"{TRIAL}__env",)
+    assert not Path(str(docker.downs) + ".saw_key").exists()
+
+
+@pytest.mark.parametrize("override", ["./harbor", "bin/harbor", os.path.join("bin", "harbor")])
+def test_a_relative_harbor_path_with_dot_is_made_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(runner.HARBOR_BIN_ENV, override)
+    assert harbor_bin() == (os.path.abspath(override),)
+
+
+def test_a_relative_path_found_on_path_is_made_absolute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(runner.HARBOR_BIN_ENV, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    monkeypatch.setattr(shutil, "which", lambda _: os.path.join("bin", "harbor"))
+    assert harbor_bin() == (str(tmp_path / "bin" / "harbor"),)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="suspended start is Windows-only")
+def test_an_interrupt_while_harbor_is_suspended_kills_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_fake_harbor(tmp_path, monkeypatch, REWARD_ONE, sleep_sec=30)
+    started: list[runner._Harbor] = []
+    real = runner._Harbor
+
+    class Recording(real):  # type: ignore[misc,valid-type]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    def interrupted(pid: int) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "_Harbor", Recording)
+    monkeypatch.setattr(runner, "_job_for", interrupted)
+    jobs = tmp_path / "jobs"
+    command = build_harbor_command(tmp_path / "task", agent="a:B", jobs_dir=jobs, job_name="r")
+    with (
+        (tmp_path / "log.txt").open("w", encoding="utf-8") as handle,
+        pytest.raises(KeyboardInterrupt),
+    ):
+        runner._start(command, handle, cwd=tmp_path)
+    assert len(started) == 1
+    assert started[0].poll() is not None  # killed, not left suspended
+    assert not (jobs / "r").exists()  # it never ran
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_a_reaped_harbors_group_is_never_signalled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once Harbor is reaped its PID, the group ID, can be reused by an
+    unrelated process group."""
+    import subprocess
+
+    monkeypatch.setattr(runner, "_CAN_WAIT_UNREAPED", True)
+    process = runner._Harbor([sys.executable, "-c", "pass"], start_new_session=True)
+    process.wait()
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+    runner._stop_tree(process)
+    assert sent == []
+    assert isinstance(process, subprocess.Popen)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_an_exited_but_unreaped_harbors_group_is_signalled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = runner._Harbor([sys.executable, "-c", "pass"], start_new_session=True)
+    assert runner._wait(process, 30) == (0, False)
+    assert process.returncode is None  # observed, not reaped
+    sent: list[tuple[int, int]] = []
+    real_killpg = os.killpg  # type: ignore[attr-defined,unused-ignore]
+
+    def recording_killpg(pgid: int, sig: int) -> None:
+        sent.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", recording_killpg)
+    runner._stop_tree(process)
+    assert sent and sent[-1][0] == process.pid
+    assert process.returncode == 0  # reaped afterwards
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_without_waitid_a_leftover_child_is_still_stopped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """macOS before Python 3.13 has no os.waitid, so _wait reaps Harbor;
+    the group still gets one SIGKILL, which reaches the leftover child."""
+    monkeypatch.setattr(runner, "_CAN_WAIT_UNREAPED", False)
+    pid_file = tmp_path / "child.pid"
+    code = (
+        "import subprocess, sys, pathlib\n"
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(c.pid))\n"
+    )
+    process = runner._Harbor([sys.executable, "-c", code], start_new_session=True)
+    assert runner._wait(process, 30) == (0, False)
+    assert process.returncode == 0  # reaped: no waitid here
+    child = int(pid_file.read_text())
+    sent: list[tuple[int, int]] = []
+    real_killpg = os.killpg  # type: ignore[attr-defined,unused-ignore]
+
+    def recording_killpg(pgid: int, sig: int) -> None:
+        sent.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", recording_killpg)
+    runner._stop_tree(process)
+    runner._stop_tree(process)
+    assert sent == [(process.pid, signal.SIGKILL)]  # type: ignore[attr-defined,unused-ignore]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        # it is not our child, so init reaps it; until then it may be a zombie
+        if (
+            Path(f"/proc/{child}/stat").exists()
+            and ") Z " in Path(f"/proc/{child}/stat").read_text()
+        ):
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("leftover child still running")

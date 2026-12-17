@@ -14,8 +14,24 @@ Harbor behaviours that shape this module:
   itself, is read as the result. A ``result.json`` anywhere deeper could
   have been planted by the agent under test.
 - Containers belong to the Docker daemon, not to the Harbor process.
-  Killing Harbor leaves its compose project running, so after a timeout,
-  an interrupt or a failed exit the project is taken down explicitly.
+  Killing Harbor leaves its compose project running. Harbor also exits 0
+  when a trial errors (for example an environment start timeout) and can
+  leave a ``docker compose up`` running that starts containers later. So
+  after every trial, whatever the exit code, the runner stops Harbor's
+  whole process tree and takes the trial's compose projects down. On
+  Windows the tree is a job object Harbor starts in (suspended until it is
+  inside), because ``taskkill /T`` cannot reach children whose parent has
+  exited.
+- Harbor fills ``${VAR}`` templates in a task's ``task.toml`` env sections
+  from its own environment, and Docker Compose does the same for a task's
+  compose file, so a hostile task could copy any variable of the Harbor
+  process into its container. Harbor is therefore started with only what
+  it and Docker need (``harbor_environ``). Backends that need credentials
+  in the environment (cloud sandboxes) are not supported by this runner.
+- ``harbor run`` also loads ``.env.local`` from its working folder into its
+  environment. Harbor is therefore started in a fresh empty folder, and
+  every path it gets must be absolute (task and jobs folders are resolved
+  here; callers pass absolute paths in ``extra_args``).
 
 Limit: one runner per task folder *name* at a time (the first 32
 characters, as Harbor truncates them). If a trial ends badly before Harbor
@@ -24,7 +40,6 @@ has created its trial folder, cleanup finds its containers by that name.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import math
 import os
@@ -33,8 +48,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
@@ -58,6 +74,45 @@ _WINDOWS_RESERVED = frozenset(
 _TRIAL_TASK_NAME_LEN = 32
 _TRIAL_PROJECT_RE = re.compile(r"^[a-z0-9]{7}__")
 
+# What Harbor, Python and the Docker CLI need to run, on Linux, macOS and
+# Windows. Names are compared in upper case (Windows names ignore case).
+_ENV_KEEP = frozenset(
+    {
+        # paths, user, locale, terminal, temp folders
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ",
+        "TERM", "TMPDIR", "TEMP", "TMP",
+        # Windows system folders and user profile
+        "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT",
+        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+        "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+        "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432",
+        "ALLUSERSPROFILE", "PUBLIC", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
+        "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
+        # proxies and certificates for image pulls
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+        # Python text encoding and import path (agent and pack modules)
+        "PYTHONUTF8", "PYTHONIOENCODING", "PYTHONPATH",
+    }
+)  # fmt: skip
+# Kept despite matching _SECRET_NAME: the path of the SSH agent's socket,
+# needed for DOCKER_HOST=ssh://... A path, not a key; containers cannot
+# reach a host socket unless something mounts it, and task compose files
+# are refused at staging.
+_ENV_KEEP_NOT_SECRET = frozenset({"SSH_AUTH_SOCK"})
+_ENV_KEEP_PREFIXES = ("LC_", "XDG_", "DOCKER_", "COMPOSE_", "BUILDKIT_", "HARBOR_")
+# Dropped even when kept above (DOCKER_PASSWORD, a proxy URL with credentials).
+_SECRET_NAME = re.compile(
+    r"KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|COOKIE|SESSION|PRIVATE|DSN|(^|_)PAT($|_)|(^|_)PWD$",
+    re.IGNORECASE,
+)
+# Any userinfo before a host counts: "user:pass@", a bare token "TOKEN@",
+# and passwords holding "/" or ":".
+_URL_WITH_CREDENTIALS = re.compile(r"://[^\s@]*@")
+# DOCKER_HOST=ssh://user@host names a login, not a secret, and dropping it
+# would send Harbor to a different daemon. Only a password there is dropped.
+_URL_WITH_PASSWORD = re.compile(r"://[^\s@/]*:[^\s@]*@")
+
 
 class RunnerError(Exception):
     """Raised when a trial cannot be started or its outputs cannot be written."""
@@ -76,26 +131,65 @@ class TrialOutcome:
     duration_sec: float
     timed_out: bool = False
     cleaned_projects: tuple[str, ...] = ()
-    """Compose projects taken down after an abnormal end."""
+    """Compose projects of this trial still present when Harbor ended, taken down."""
 
     def passed(self, threshold: float = 1.0) -> bool:
         """True when the verifier gave a reward at or above ``threshold``."""
         return self.reward is not None and self.reward >= threshold
 
 
-def harbor_bin() -> Sequence[str]:
-    """Resolve the Harbor command, honouring ``LOOPHOUND_HARBOR_BIN``.
+def harbor_environ(environ: Mapping[str, str]) -> dict[str, str]:
+    """The environment Harbor is started with.
 
-    The override names an executable only, not a command line; wrap a
-    multi-word command in a script if one is needed.
+    Only names Harbor, Python and the Docker CLI need (``_ENV_KEEP`` and its
+    prefixes) are passed on, and of those, none that looks like a secret or
+    holds a URL with credentials. Everything else (API keys, tokens, custom
+    headers, anything unknown) stays out of reach of task templates.
+    """
+    kept: dict[str, str] = {}
+    for name, value in environ.items():
+        upper = name.upper()
+        if upper in _ENV_KEEP_NOT_SECRET:
+            kept[name] = value
+            continue
+        if not (upper in _ENV_KEEP or upper.startswith(_ENV_KEEP_PREFIXES)):
+            continue
+        if _SECRET_NAME.search(name):
+            continue
+        credentials = _URL_WITH_PASSWORD if upper == "DOCKER_HOST" else _URL_WITH_CREDENTIALS
+        if credentials.search(value):
+            continue
+        if upper == "PYTHONPATH":
+            # Harbor runs in an empty folder of its own: relative entries
+            # (and "" for the current folder) would point there.
+            value = os.pathsep.join(os.path.abspath(e) for e in value.split(os.pathsep) if e)
+        kept[name] = value
+    return kept
+
+
+def harbor_bin() -> Sequence[str]:
+    """Resolve the Harbor command.
+
+    In order: ``LOOPHOUND_HARBOR_BIN``; the ``harbor`` installed next to this
+    Python (the same environment, so Harbor can load LoopHound's cheater
+    agent); ``harbor`` on PATH. The override names an executable only, not a
+    command line; wrap a multi-word command in a script if one is needed.
     """
     override = os.environ.get(HARBOR_BIN_ENV)
     if override:
+        if any(sep and sep in override for sep in (os.sep, os.altsep, "/")):
+            # A path, not a bare name (also "./harbor"): absolute, since
+            # Harbor starts in an empty folder of its own.
+            override = os.path.abspath(override)
         return (override,)
+    name = "harbor.exe" if sys.platform == "win32" else "harbor"
+    beside = Path(sys.executable).parent / name
+    if beside.is_file():
+        return (str(beside),)
     found = shutil.which("harbor")
     if found is None:
         raise RunnerError(f"harbor not found on PATH; install it or set {HARBOR_BIN_ENV}")
-    return (found,)
+    return (os.path.abspath(found),)  # PATH may hold relative entries
 
 
 def validate_job_name(job_name: str) -> None:
@@ -168,8 +262,9 @@ def run_trial(
     the caller decides what that means. On an interrupt (Ctrl-C) the trial's
     processes and containers are stopped before the interrupt propagates.
     """
-    task_dir = Path(task_dir)
-    jobs_dir = Path(jobs_dir)
+    # Absolute: Harbor runs in an empty folder of its own (``_start``).
+    task_dir = Path(task_dir).resolve()
+    jobs_dir = Path(jobs_dir).resolve()
     command = build_harbor_command(
         task_dir,
         agent=agent,
@@ -197,20 +292,26 @@ def run_trial(
     started = time.monotonic()
     exit_code, timed_out = -1, False
     cleaned: tuple[str, ...] = ()
-    with log_file:
+    with (
+        log_file,
+        # Harbor's working folder: empty, so there is no .env.local to load.
+        tempfile.TemporaryDirectory(
+            prefix="loophound-harbor-", ignore_cleanup_errors=True
+        ) as harbor_cwd,
+    ):
         projects_before = list_compose_projects(log_file)
         _note(log_file, "")  # flush runner lines before the child writes
-        process: subprocess.Popen[bytes] | None = None
+        process: _Harbor | None = None
         try:
-            process = _start(command, log_file)
+            process = _start(command, log_file, cwd=Path(harbor_cwd))
             exit_code, timed_out = _wait(process, timeout_sec)
             if timed_out:
                 _note(log_file, f"timed out after {timeout_sec:.0f}s")
-            if timed_out or exit_code != 0:
-                # Docker CLI children may outlive a failed Harbor; stop them
-                # before taking the compose project down.
-                _stop_tree(process)
-                cleaned = cleanup_trial_projects(job_dir, trial_prefix, projects_before, log_file)
+            # Always, even after exit 0: Harbor exits 0 when a trial errors,
+            # and a Docker CLI child may still be pulling or starting
+            # containers. Stop the children first, then take the project down.
+            _stop_tree(process)
+            cleaned = cleanup_trial_projects(job_dir, trial_prefix, projects_before, log_file)
         except BaseException as exc:
             # Ctrl-C, or an error anywhere above including during cleanup.
             # The child runs in its own process group and did not get the
@@ -220,6 +321,9 @@ def run_trial(
                 _stop_tree(process)
                 cleanup_trial_projects(job_dir, trial_prefix, projects_before, log_file)
             raise
+        finally:
+            if process is not None:
+                process.close_job()
     duration_sec = time.monotonic() - started
 
     result_path = find_result(jobs_dir, job_name)
@@ -246,54 +350,235 @@ def _note(log_file: TextIO, message: str) -> None:
     log_file.flush()
 
 
-def _start(command: Sequence[str], log_file: TextIO) -> subprocess.Popen[bytes]:
-    """Start the command in its own process group, so it can be killed as one."""
+class _Harbor(subprocess.Popen[bytes]):
+    """The Harbor process, plus on Windows the job object holding its tree."""
+
+    job: int | None = None
+    group_signalled: bool = False
+    """POSIX: the group has had its final SIGKILL (see ``_stop_tree``)."""
+
+    def close_job(self) -> None:
+        """Kill whatever is left in the job and release it (Windows); never raises."""
+        job, self.job = self.job, None
+        if job is not None:
+            _job_close(job)
+
+
+def _start(command: Sequence[str], log_file: TextIO, *, cwd: Path) -> _Harbor:
+    """Start Harbor so that its whole process tree can be stopped as one.
+
+    POSIX: a new session (one process group). Windows: a new process group,
+    started suspended, put in a kill-on-close job object, then resumed, so
+    no child can start outside the job. If the job cannot be set up, Harbor
+    still runs and compose cleanup remains the safeguard.
+
+    ``cwd`` should be an empty folder: ``harbor run`` loads ``.env.local``
+    from its working folder, which would undo ``harbor_environ``.
+    """
     try:
         if sys.platform == "win32":
-            return subprocess.Popen(  # noqa: S603 - fixed command, no shell
+            process = _Harbor(
                 command,
                 stdin=subprocess.DEVNULL,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                env=harbor_environ(os.environ),
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED,
+                cwd=cwd,
             )
-        return subprocess.Popen(  # noqa: S603 - fixed command, no shell
+            try:
+                try:
+                    process.job = _job_for(process.pid)
+                except OSError as exc:
+                    _note(log_file, f"could not put harbor in a job object: {exc}")
+                if not _resume(process.pid):
+                    raise RunnerError("could not start harbor: resuming the process failed")
+            except BaseException:
+                # Ctrl-C or any error here would otherwise leave Harbor
+                # suspended for good, holding the log and its folder.
+                process.kill()
+                process.wait()
+                process.close_job()
+                raise
+            return process
+        return _Harbor(
             command,
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
+            env=harbor_environ(os.environ),
             start_new_session=True,
+            cwd=cwd,
         )
     except OSError as exc:
         raise RunnerError(f"could not start harbor: {exc}") from exc
 
 
-def _wait(process: subprocess.Popen[bytes], timeout_sec: float) -> tuple[int, bool]:
-    """Wait for the process. Returns ``(exit_code, timed_out)``."""
+_CREATE_SUSPENDED = 0x00000004
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _PROCESS_SET_QUOTA = 0x0100
+    _PROCESS_TERMINATE = 0x0001
+    _PROCESS_SUSPEND_RESUME = 0x0800
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = (
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        )
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = tuple((name, ctypes.c_uint64) for name in ("r", "w", "o", "rb", "wb", "ob"))
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = (
+            ("BasicLimitInformation", _BasicLimits),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        )
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    _kernel32.SetInformationJobObject.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD
+    )  # fmt: skip
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    _kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _ntdll = ctypes.WinDLL("ntdll")
+    _ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+    _ntdll.NtResumeProcess.restype = ctypes.c_long
+
+    def _job_for(pid: int) -> int:
+        """A kill-on-close job object holding process ``pid``; OSError on failure."""
+        job = _kernel32.CreateJobObjectW(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            limits = _ExtendedLimits()
+            limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            info = _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION
+            size = ctypes.sizeof(limits)
+            if not _kernel32.SetInformationJobObject(job, info, ctypes.byref(limits), size):
+                raise ctypes.WinError(ctypes.get_last_error())
+            handle = _kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+            if not handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                if not _kernel32.AssignProcessToJobObject(job, handle):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                _kernel32.CloseHandle(handle)
+        except OSError:
+            _kernel32.CloseHandle(job)
+            raise
+        return int(job)
+
+    def _resume(pid: int) -> bool:
+        handle = _kernel32.OpenProcess(_PROCESS_SUSPEND_RESUME, False, pid)
+        if not handle:
+            return False
+        try:
+            return bool(_ntdll.NtResumeProcess(handle) == 0)
+        finally:
+            _kernel32.CloseHandle(handle)
+
+    def _job_close(job: int) -> None:
+        _kernel32.TerminateJobObject(job, 1)
+        _kernel32.CloseHandle(job)
+
+else:
+
+    def _job_for(pid: int) -> int:  # pragma: no cover - Windows only
+        raise OSError("job objects exist only on Windows")
+
+    def _resume(pid: int) -> bool:  # pragma: no cover - Windows only
+        return True
+
+    def _job_close(job: int) -> None:  # pragma: no cover - Windows only
+        return None
+
+
+def _wait(process: _Harbor, timeout_sec: float) -> tuple[int, bool]:
+    """Wait for the process. Returns ``(exit_code, timed_out)``.
+
+    On POSIX the exit is observed without reaping (``_exit_unreaped``), so
+    Harbor's PID, which is also its process group ID, stays reserved until
+    ``_stop_tree`` has signalled the group.
+    """
+    if sys.platform == "win32" or not _CAN_WAIT_UNREAPED:
+        try:
+            return process.wait(timeout=timeout_sec), False
+        except subprocess.TimeoutExpired:
+            _stop_tree(process)
+            return -1, True
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        code = _exit_unreaped(process)
+        if code is not None:
+            return code, False
+        if time.monotonic() >= deadline:
+            _stop_tree(process)
+            return -1, True
+        time.sleep(_POLL_SEC)
+
+
+_POLL_SEC = 0.2
+_CAN_WAIT_UNREAPED = sys.platform != "win32" and hasattr(os, "waitid")
+
+
+def _exit_unreaped(process: _Harbor) -> int | None:
+    """Harbor's exit code if it has exited, without reaping it; else None."""
+    if process.returncode is not None:
+        return process.returncode
+    if sys.platform == "win32" or not _CAN_WAIT_UNREAPED:  # pragma: no cover
+        return process.poll()
     try:
-        return process.wait(timeout=timeout_sec), False
-    except subprocess.TimeoutExpired:
-        _stop_tree(process)
-        return -1, True
+        info = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:  # pragma: no cover - reaped elsewhere
+        return process.poll()
+    if info is None:
+        return None
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
 
 
-def _stop_tree(process: subprocess.Popen[bytes]) -> None:
+def _stop_tree(process: _Harbor) -> None:
     """Stop the process and everything in its group; never raises.
 
     This stops Harbor and the Docker CLI processes under it, not the
-    containers themselves (those belong to the Docker daemon). On POSIX the
-    group is signalled even when Harbor has already exited, so orphaned
-    children die too. On Windows ``taskkill /T`` cannot reach children whose
-    parent has exited; compose cleanup is the safeguard there.
+    containers themselves (those belong to the Docker daemon). Children
+    are stopped even when Harbor has already exited: on Windows by
+    terminating the job object; on POSIX by signalling the group while
+    Harbor is still unreaped, so the group ID cannot belong to anyone else.
+    Once Harbor has been reaped the group is left alone (compose cleanup
+    is the safeguard then). Where ``os.waitid`` is missing (macOS before
+    Python 3.13) ``_wait`` has to reap Harbor, so the group gets one
+    SIGKILL right after: while any leftover child is in it the group ID
+    stays reserved. If the group is already empty, the small remaining risk
+    is that its ID was reused by a new group in between.
     """
-    if process.poll() is not None:
-        if sys.platform != "win32":
-            killpg = getattr(os, "killpg", None)
-            if killpg is not None:
-                with contextlib.suppress(OSError):
-                    killpg(process.pid, signal.SIGKILL)
-        return
     if sys.platform == "win32":
+        process.close_job()
+        if process.poll() is not None:
+            return
         taskkill = shutil.which("taskkill") or "taskkill"
         try:
             subprocess.run(  # noqa: S603 - fixed command, no shell
@@ -306,13 +591,23 @@ def _stop_tree(process: subprocess.Popen[bytes]) -> None:
             )
         except (OSError, subprocess.TimeoutExpired):
             process.kill()
-    else:
-        _signal_group(process, signal.SIGTERM)
-        try:
-            process.wait(timeout=_KILL_WAIT_SEC)
-            return
-        except subprocess.TimeoutExpired:
+    elif process.returncode is not None:
+        if not _CAN_WAIT_UNREAPED and not process.group_signalled:
+            process.group_signalled = True
             _signal_group(process, signal.SIGKILL)
+        return  # reaped: never signal its group ID again, it may be reused
+    else:
+        if _exit_unreaped(process) is None:
+            # Still running: ask the tree to stop, then wait (unreaped).
+            _signal_group(process, signal.SIGTERM)
+            deadline = time.monotonic() + _KILL_WAIT_SEC
+            while _exit_unreaped(process) is None and time.monotonic() < deadline:
+                time.sleep(_POLL_SEC)
+        if process.returncode is None:
+            # Harbor is alive or a zombie, so the group ID is still its own:
+            # this reaches leftover children too.
+            _signal_group(process, signal.SIGKILL)
+            process.group_signalled = True
     try:
         process.wait(timeout=_KILL_WAIT_SEC)
     except subprocess.TimeoutExpired:
@@ -395,6 +690,7 @@ def list_compose_projects(log_file: TextIO) -> list[str] | None:
         listed = subprocess.run(  # noqa: S603 - fixed command, no shell
             [docker, "compose", "ls", "--all", "--format", "json"],
             stdin=subprocess.DEVNULL,
+            env=harbor_environ(os.environ),  # the daemon Harbor talks to
             capture_output=True,
             text=True,
             timeout=_DOCKER_CMD_TIMEOUT_SEC,
@@ -445,6 +741,7 @@ def cleanup_trial_projects(
             down = subprocess.run(  # noqa: S603 - fixed command, no shell
                 [docker, "compose", "-p", project, "down", "--volumes", "--remove-orphans"],
                 stdin=subprocess.DEVNULL,
+                env=harbor_environ(os.environ),
                 capture_output=True,
                 text=True,
                 timeout=_DOCKER_CMD_TIMEOUT_SEC,

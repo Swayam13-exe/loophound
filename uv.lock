@@ -1689,6 +1689,7 @@ version = "0.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "harbor" },
+    { name = "httpx" },
     { name = "tomli-w" },
 ]
 
@@ -1703,6 +1704,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "harbor", specifier = ">=0.28,<0.29" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "tomli-w", specifier = ">=1.0" },
 ]
 

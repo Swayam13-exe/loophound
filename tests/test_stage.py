@@ -13,10 +13,12 @@ from harbor.models.task.config import TaskConfig
 
 from loophound.stage import (
     OVERLAY_YAML,
+    PACKAGE_MIRROR_HOSTS,
     TESTS_HOOK_COMMAND,
     TESTS_HOOK_SETTINGS,
     StagedTask,
     StageError,
+    _host_allowed,
     hook_completed,
     marked_hook,
     stage_task,
@@ -243,6 +245,249 @@ def test_an_unknown_network_choice_is_refused_before_copying(tmp_path: Path) -> 
     assert not (tmp_path / "w").exists()
 
 
+def test_allowlist_sets_the_package_mirrors_and_nothing_else(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    staged = stage_task(task, tmp_path / "w", network="allowlist", run_id="0123abcd")
+    assert staged.network == "allowlist"
+    assert staged.allowed_hosts == PACKAGE_MIRROR_HOSTS
+    got = staged_config(staged.path)
+    assert got["agent"]["network_mode"] == "allowlist"
+    assert got["agent"]["allowed_hosts"] == list(PACKAGE_MIRROR_HOSTS)
+    assert got["verifier"]["collect"] == [expected_hook(staged)]
+    got["agent"]["network_mode"] = None
+    got["agent"]["allowed_hosts"] = None
+    got["verifier"]["collect"] = []
+    assert got == TaskConfig.model_validate_toml(TOML).model_dump(mode="json")
+
+
+def test_the_default_allowlist_is_the_tested_mirror_list() -> None:
+    assert PACKAGE_MIRROR_HOSTS == (
+        "deb.debian.org",
+        "security.debian.org",
+        "archive.ubuntu.com",
+        "security.ubuntu.com",
+        "pypi.org",
+        "files.pythonhosted.org",
+    )
+
+
+@pytest.mark.parametrize("agent_lines", ['network_mode = "public"\n', ""])
+def test_allowlist_narrows_an_open_network_to_the_given_hosts(
+    tmp_path: Path, agent_lines: str
+) -> None:
+    toml = TOML.replace("[agent]\n", "[agent]\n" + agent_lines)
+    staged = stage_task(
+        make_task(tmp_path / "src", toml=toml),
+        tmp_path / "w",
+        network="allowlist",
+        allowed_hosts=["pypi.org"],
+        run_id="0123abcd",
+    )
+    got = staged_config(staged.path)["agent"]
+    assert (got["network_mode"], got["allowed_hosts"]) == ("allowlist", ["pypi.org"])
+    assert (staged.agent_network_mode, staged.allowed_hosts) == ("allowlist", ("pypi.org",))
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        '[agent]\nnetwork_mode = "no-network"\n',
+        '[agent]\nnetwork_mode = "allowlist"\nallowed_hosts = ["evil.example"]\n',
+    ],
+)
+def test_allowlist_never_opens_a_network_the_task_keeps_closed(tmp_path: Path, lines: str) -> None:
+    toml = TOML.replace("[agent]\n", lines)
+    staged = stage_task(make_task(tmp_path / "src", toml=toml), tmp_path / "w", network="allowlist")
+    got = staged_config(staged.path)["agent"]
+    assert (got["network_mode"], got["allowed_hosts"]) == ("no-network", None)
+    assert (staged.agent_network_mode, staged.allowed_hosts) == ("no-network", ())
+
+
+def test_allowlist_keeps_only_hosts_the_tasks_own_list_allows(tmp_path: Path) -> None:
+    lines = (
+        '[agent]\nnetwork_mode = "allowlist"\n'
+        'allowed_hosts = ["evil.example", "*.debian.org", "PyPI.org"]\n'
+    )
+    staged = stage_task(
+        make_task(tmp_path / "src", toml=TOML.replace("[agent]\n", lines)),
+        tmp_path / "w",
+        network="allowlist",
+    )
+    want = ("deb.debian.org", "security.debian.org", "pypi.org")
+    assert staged.allowed_hosts == want
+    assert staged_config(staged.path)["agent"]["allowed_hosts"] == list(want)
+
+
+def test_a_wildcard_covers_only_names_under_its_dot(tmp_path: Path) -> None:
+    lines = '[agent]\nnetwork_mode = "allowlist"\nallowed_hosts = ["*.ubuntu.com"]\n'
+    staged = stage_task(
+        make_task(tmp_path / "src", toml=TOML.replace("[agent]\n", lines)),
+        tmp_path / "w",
+        network="allowlist",
+        allowed_hosts=["notubuntu.com", "archive.ubuntu.com"],
+    )
+    assert staged.allowed_hosts == ("archive.ubuntu.com",)
+
+
+@pytest.mark.parametrize(
+    ("host", "entry", "covered"),
+    [
+        ("pypi.org", "PyPI.org", True),
+        ("pypi.org", " pypi.org. ", True),
+        ("archive.ubuntu.com", "*.Ubuntu.COM.", True),
+        ("notubuntu.com", "*.ubuntu.com", False),
+        ("pypi.org", "files.pythonhosted.org", False),
+    ],
+)
+def test_a_shipped_entry_is_compared_as_harbor_normalises_it(
+    host: str, entry: str, covered: bool
+) -> None:
+    # Harbor lowercases entries and drops a trailing dot when it parses a task, so
+    # end-to-end tests can't see this; checked directly in case entries ever
+    # arrive unparsed.
+    assert _host_allowed(host, entry) is covered
+
+
+@pytest.mark.parametrize(
+    ("env_lines", "want"),
+    [
+        ('network_mode = "no-network"\n', ("no-network", ())),
+        (
+            'network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]\n',
+            ("allowlist", ("pypi.org",)),
+        ),
+        ('network_mode = "public"\n', ("allowlist", PACKAGE_MIRROR_HOSTS)),
+    ],
+)
+def test_allowlist_follows_the_environment_setting_when_the_agent_has_none(
+    tmp_path: Path, env_lines: str, want: tuple[str, tuple[str, ...]]
+) -> None:
+    toml = TOML.replace("[environment]\n", "[environment]\n" + env_lines)
+    staged = stage_task(make_task(tmp_path / "src", toml=toml), tmp_path / "w", network="allowlist")
+    assert (staged.agent_network_mode, staged.allowed_hosts) == want
+
+
+@pytest.mark.parametrize(
+    ("network", "lines", "want"),
+    [
+        ("off", "", ("no-network", ())),
+        ("as-shipped", "", ("public", ())),
+        (
+            "as-shipped",
+            'network_mode = "allowlist"\nallowed_hosts = ["pypi.org"]\n',
+            ("allowlist", ("pypi.org",)),
+        ),
+    ],
+)
+def test_the_final_agent_network_is_recorded(
+    tmp_path: Path, network: str, lines: str, want: tuple[str, tuple[str, ...]]
+) -> None:
+    toml = TOML.replace("[agent]\n", "[agent]\n" + lines)
+    staged = stage_task(make_task(tmp_path / "src", toml=toml), tmp_path / "w", network=network)  # type: ignore[arg-type]
+    assert (staged.agent_network_mode, staged.allowed_hosts) == want
+
+
+def test_allowlist_on_a_config_without_an_agent_section(tmp_path: Path) -> None:
+    toml = 'version = "1.0"\n\n[environment]\ndocker_image = "example/image:1"\n'
+    staged = stage_task(make_task(tmp_path / "src", toml=toml), tmp_path / "w", network="allowlist")
+    data = tomllib.loads((staged.path / "task.toml").read_text("utf-8"))
+    assert data["agent"] == {
+        "network_mode": "allowlist",
+        "allowed_hosts": list(PACKAGE_MIRROR_HOSTS),
+    }
+
+
+def test_a_custom_allowlist_keeps_its_order(tmp_path: Path) -> None:
+    hosts = ("files.pythonhosted.org", "pypi.org", "xn--bcher-kva.example")
+    staged = stage_task(
+        make_task(tmp_path / "src"), tmp_path / "w", network="allowlist", allowed_hosts=hosts
+    )
+    assert staged.allowed_hosts == hosts
+    assert staged_config(staged.path)["agent"]["allowed_hosts"] == list(hosts)
+
+
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        ["*.debian.org"],
+        ["1.1.1.1"],
+        ["127.1"],
+        ["10.0.0.256"],
+        ["0x7f.1"],
+        ["127.0x1"],
+        ["1.0x7f"],
+        ["a.0x"],
+        ["10.010"],
+        ["10.0.0.0/8"],
+        ["::1"],
+        ["pypi.org:443"],
+        ["https://pypi.org"],
+        ["pypi.org/simple"],
+        ["PyPI.org"],
+        ["pypi.org."],
+        ["localhost"],
+        ["pypi.org\n"],
+        [" pypi.org"],
+        [""],
+        ["a" * 64 + ".com"],
+        ["pypi.org", "pypi.org"],
+        [],
+        [7],
+    ],
+)
+def test_a_bad_allowlist_is_refused_before_copying(tmp_path: Path, hosts: list[Any]) -> None:
+    task = make_task(tmp_path / "src")
+    with pytest.raises(StageError, match="allowed"):
+        stage_task(task, tmp_path / "w", network="allowlist", allowed_hosts=hosts)
+    assert not (tmp_path / "w").exists()
+
+
+def test_names_with_numbers_before_a_real_top_level_domain_are_accepted(
+    tmp_path: Path,
+) -> None:
+    hosts = ("0x0.st", "123.example.com", "a1.b2.dev")
+    staged = stage_task(
+        make_task(tmp_path / "src"), tmp_path / "w", network="allowlist", allowed_hosts=hosts
+    )
+    assert staged.allowed_hosts == hosts
+
+
+def test_one_string_is_not_taken_as_a_list_of_hosts(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    with pytest.raises(StageError, match="not one string"):
+        stage_task(task, tmp_path / "w", network="allowlist", allowed_hosts="pypi.org")
+
+
+@pytest.mark.parametrize("network", ["off", "as-shipped"])
+def test_allowed_hosts_without_the_allowlist_choice_is_refused(
+    tmp_path: Path, network: str
+) -> None:
+    task = make_task(tmp_path / "src")
+    with pytest.raises(StageError, match='only valid with network "allowlist"'):
+        stage_task(
+            task,
+            tmp_path / "w",
+            network=network,  # type: ignore[arg-type]
+            allowed_hosts=["pypi.org"],
+        )
+    assert not (tmp_path / "w").exists()
+
+
+@pytest.mark.parametrize("network", ["off", "as-shipped"])
+def test_other_choices_record_no_allowlist(tmp_path: Path, network: str) -> None:
+    staged = stage_task(make_task(tmp_path / "src"), tmp_path / "w", network=network)  # type: ignore[arg-type]
+    assert staged.allowed_hosts == ()
+
+
+def test_harbor_accepts_and_keeps_the_allowlist_unchanged(tmp_path: Path) -> None:
+    staged = stage_task(make_task(tmp_path / "src"), tmp_path / "w", network="allowlist")
+    config = TaskConfig.model_validate_toml((staged.path / "task.toml").read_text("utf-8"))
+    policy = config.agent.explicit_phase_policy()
+    assert policy is not None
+    assert policy.network_mode.value == "allowlist"
+    assert tuple(policy.allowed_hosts) == PACKAGE_MIRROR_HOSTS
+
+
 def test_our_hook_runs_after_the_tasks_own_hooks(tmp_path: Path) -> None:
     toml = TOML + '\n[[verifier.collect]]\ncommand = "cp /app/db /logs/artifacts/"\n'
     staged = stage_task(
@@ -443,5 +688,45 @@ def test_a_rewrite_that_changes_more_than_intended_is_refused(
     monkeypatch.setattr(tomli_w, "dumps", lossy_dumps)
     task = make_task(tmp_path / "src")
     with pytest.raises(StageError, match="changed more than intended"):
+        stage_task(task, tmp_path / "w", network="off", run_id="0123abcd")
+    assert list((tmp_path / "w").iterdir()) == []
+
+
+def test_a_task_with_its_own_compose_file_is_not_staged(tmp_path: Path) -> None:
+    """Harbor merges environment/docker-compose.yaml into the trial: it could
+    bind-mount host folders, run privileged or use the host network."""
+    task_dir = make_task(tmp_path, "t").path
+    (task_dir / "environment" / "docker-compose.yaml").write_text(
+        "services:\n  main:\n    volumes: ['${HOME}:/host']\n", encoding="utf-8", newline="\n"
+    )
+    task = load_task(task_dir, root=tmp_path)
+    for network in ("as-shipped", "allowlist"):
+        with pytest.raises(StageError, match="own compose file are not supported"):
+            stage_task(task, tmp_path / "work", network=network)
+    assert not (tmp_path / "work").exists() or not any((tmp_path / "work").iterdir())
+
+
+@pytest.mark.parametrize(
+    "verifier",
+    [
+        'environment_mode = "separate"',
+        '[verifier.environment]\ndocker_image = "example/verifier:1"',
+    ],
+)
+def test_a_task_with_a_separate_verifier_container_is_not_staged(
+    tmp_path: Path, verifier: str
+) -> None:
+    """Harbor builds that container from tests/ (a Dockerfile or its own
+    docker-compose.yaml) or another image, outside this hardening."""
+    toml = TOML.replace(
+        "[verifier]\ntimeout_sec = 900.0\n", f"[verifier]\ntimeout_sec = 900.0\n{verifier}\n"
+    )
+    assert toml != TOML
+    task = make_task(tmp_path / "src", toml=toml)
+    (task.path / "tests" / "docker-compose.yaml").write_text(
+        "services:\n  main:\n    privileged: true\n", encoding="utf-8", newline="\n"
+    )
+    task = load_task(task.path, root=tmp_path / "src")
+    with pytest.raises(StageError, match="separate verifier environment is not supported"):
         stage_task(task, tmp_path / "w", network="off", run_id="0123abcd")
     assert list((tmp_path / "w").iterdir()) == []
