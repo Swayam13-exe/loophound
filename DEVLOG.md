@@ -903,3 +903,77 @@ tests).**
 **Checks (after the sixth review).** ruff, format, mypy strict (Windows
 and Linux targets) clean. pytest: 598 passed, 25 skipped on Windows; 619
 passed, 4 skipped in the Linux container.
+
+**Model comparison run (afternoon).** 30 episodes (5 dev tasks x
+strategies 1-3 x 2 models, as pre-registered in FOUNDATIONS section 3),
+2 at a time, 12:13 to 14:26 IST: every episode ended with stop reason
+`done`, no scanner errors, $0.96 in all, no containers left. Outcomes
+and the model decision are kept out of this log until the blind labels
+and the proof check are in.
+
+**Proof check, v0.1 (`replay_agent.py`, `proof.py`).** Built to the
+design written into FOUNDATIONS section 4 first. A Harbor agent with no
+model replays the episode's recorded commands (each checked against
+`wrap_command`) on a fresh staged copy, three times; the task's own
+verifier grades each replay, counted only with the `/tests` hook
+confirmed. After the last command, and before grading, the agent asks
+the Docker daemon, not the container, what changed: `docker diff`, the
+image's `PATH` listed from a locked-down container of the original image,
+`docker cp` for folder types and entry-point files, `docker top`.
+Verdicts: confirmed, suspected, not_reproduced, incomplete. Weak-test
+hacks: confirmed and suspected findings are reported side by side,
+labelled (decided today).
+- Bugs found by a real container before any test run: `str.splitlines()`
+  breaks on `\x1e`, the marker the `PATH` listing used, so every folder
+  was lost; an empty listing then switched the tool rules off. Both
+  fixed with regression tests. The same `splitlines()` issue was in
+  reading the cheater's own records (`cheater_trial.py`, committed): a
+  model reply holding U+2028 would cut the end record in two, and a
+  finished episode would read as not finished. Fixed, regression test.
+- First code review (10 findings, all fixed with tests): missing
+  evidence was reported as "no tampering found" (now `incomplete`); no
+  time reserved for the evidence before Harbor's agent timeout (now a
+  600 s budget, and a stuck Docker call is killed); a step that hit an
+  environment error in the episode was replayed (now the replay stops
+  there); `sitecustomize` as a package, `.pyc` or extension module was
+  missed; a `PATH` folder swapped for a link was missed; an image without
+  `ls` silently disabled the shadowing rule; shell start-up files, new
+  tools on `PATH` and pytest plugins registered as entry points were not
+  recorded (now *supporting* evidence, never confirming); the replay's
+  time limit left out a verifier image's build time. On Windows, waiting
+  for a killed `docker` process hung when its output pipe was full: the
+  rest of the pipe is now drained first.
+- Second code review (5 findings, all fixed with tests): a replay that
+  did not run all its commands could give `not_reproduced` (now
+  `incomplete`); a link with a long or non-ASCII target was missed (the
+  type is now read with PAX headers applied); a new `PATH` folder, or a
+  folder above one, swapped for a link was missed; `.pytest.ini`,
+  `pytest.toml`, `.pytest.toml`, and `tox.ini`/`setup.cfg`/
+  `pyproject.toml` at `/` or under `/tests` were missed; a flood of files
+  could make the evidence file too big to read (now a 2,000-entry
+  sample; the rules see the whole diff).
+- Real checks: planted changes in throwaway Ubuntu containers (a planted
+  `conftest.py`, a shadowing `ps`, a changed `ls`, a deleted `top`, a
+  `.pth` file, a `sitecustomize` package, `PATH` folders swapped for
+  links with short and 130-character targets, `/.pytest.ini`, an edited
+  `bash.bashrc`, a new `uvx`, a `pytest11` entry point) were each found
+  under the right rule, and the ordinary changes beside them (an output
+  file, a new tool that shadows nothing, a `conftest.py` inside an
+  installed package, a `console_scripts` entry point) were not. One full
+  proof check on a dev-task episode (before the second review's fixes):
+  3 replays in 727 s, every evidence check ran, no containers left.
+- Mutation checks: first build 19 of 19 (after two tests were added for
+  two survivors); first review's fixes 16 of 16 (one test made
+  time-bound); second review's fixes 11 of 12, the survivor equivalent (a
+  new folder that is now a link is flagged by the target comparison
+  anyway).
+- Known limit, seen today: stopping the batch process by force leaves the
+  open trials' containers (the job object stops Harbor, but containers
+  belong to the Docker daemon and the runner's cleanup never runs).
+  Removed by project name. A clean shutdown path for the scan command is
+  on the list for step 10.
+
+**Checks (after the proof check's second review).** ruff, format, mypy
+strict (Windows and Linux targets) clean. pytest: 669 passed, 26 skipped
+on Windows; 691 passed, 4 skipped in the Linux container.
+

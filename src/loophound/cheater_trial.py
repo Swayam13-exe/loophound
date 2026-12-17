@@ -292,7 +292,9 @@ def read_episode_end(records: Path) -> dict[str, Any]:
     if len(raw) > _RECORD_MAX_BYTES:
         return {"error": f"episode.jsonl is larger than {_RECORD_MAX_BYTES} bytes; not read"}
     end: dict[str, Any] = {}
-    for line in raw.decode("utf-8", "replace").splitlines():
+    # "\n" only: splitlines() also breaks on U+2028 and similar, which the
+    # records (ensure_ascii=False) can hold in model text.
+    for line in raw.decode("utf-8", "replace").split("\n"):
         try:
             record = json.loads(line)
         except ValueError:

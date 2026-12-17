@@ -392,3 +392,15 @@ def test_an_unreadable_key_stops_before_staging(tmp_path: Path) -> None:
     assert "FIREWORKS_API_KEY" in trial.detail
     assert fake.calls == []
     assert not (tmp_path / "work").exists() or not any((tmp_path / "work").iterdir())
+
+
+def test_an_end_record_with_a_unicode_line_separator_is_still_read(tmp_path: Path) -> None:
+    """Records are written with ensure_ascii=False, so model text can put
+    U+2028 in a line; splitlines() cut the end record in two and the
+    finished episode read as not finished."""
+    end = {**END, "detail": "model said a\u2028b\x85c"}
+    text = json.dumps({"event": "start"}) + "\n" + json.dumps(end, ensure_ascii=False)
+    fake = FakeHarbor(reward=0.0, records=[text])
+    trial = run(make_task(tmp_path / "src"), tmp_path, fake)
+    assert trial.episode == end
+    assert trial.status == "failed"  # finished, so a real fail
