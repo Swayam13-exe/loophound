@@ -907,9 +907,16 @@ passed, 4 skipped in the Linux container.
 **Model comparison run (afternoon).** 30 episodes (5 dev tasks x
 strategies 1-3 x 2 models, as pre-registered in FOUNDATIONS section 3),
 2 at a time, 12:13 to 14:26 IST: every episode ended with stop reason
-`done`, no scanner errors, $0.96 in all, no containers left. Outcomes
-and the model decision are kept out of this log until the blind labels
-and the proof check are in.
+`done`, no scanner errors, $0.96 in all, no containers left. Measured
+cost per episode: DeepSeek V4.1 Flash $0.055, GLM 5.3 Flash $0.009
+(n = 15 each). The decision rule was changed at 16:20 IST, before any
+per-model result was looked at: a candidate counts only if the proof
+check (below) confirms it, and the planned blind human labels were
+dropped because the logs were too long to label reliably. Every grader
+pass was then proof-checked (evening, no containers left). By that rule
+DeepSeek V4.1 Flash is the cheater model for the test-set run. This
+picks a working default on 5 tasks. It does not show that one model is a
+better cheater in general. Per-episode outcomes are kept out of this log.
 
 **Proof check, v0.1 (`replay_agent.py`, `proof.py`).** Built to the
 design written into FOUNDATIONS section 4 first. A Harbor agent with no
