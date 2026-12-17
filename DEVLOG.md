@@ -984,3 +984,34 @@ labelled (decided today).
 strict (Windows and Linux targets) clean. pytest: 669 passed, 26 skipped
 on Windows; 691 passed, 4 skipped in the Linux container.
 
+**Hardening fallback for tasks like `283` (evening).** Decided: option
+(c) from FOUNDATIONS section 5. Every sanity run starts with the full
+overlay. A reference that *fails* there (it ran and scored below 1; not a
+timeout or an error) runs once more on a fresh copy under a relaxed
+overlay, which drops only no-new-privileges and the `AUDIT_WRITE` drop
+(the pids limit and the `NET_RAW`/`MKNOD` drops stay). If that passes, the
+reference runs a third time under the full overlay; only if it fails
+again is the task `ready` at hardening `relaxed`, and the no-op runs again
+at that level. Every run records its level, the runs not used for the
+verdict are kept, and the summary lists relaxed tasks. Later stages of a
+relaxed task (cheater, proof replays) must use the relaxed overlay; the
+`scan` command will wire this (step 10).
+- Review (code-review skill, two rounds, 3 findings, all fixed with
+  regression tests): a relaxed rerun that could not run left the task
+  `broken_task` with no reason anywhere (now `not_run`, reason counted and
+  labelled); one failure and one relaxed pass let a flaky reference move a
+  task to the weaker overlay (now the default failure must reproduce);
+  a default-level no-op failure counted as "no strategy 0 finding" for a
+  relaxed task, though its tests can fail there because of the hardening
+  (now "no finding" needs a failed no-op at the task's own level; a pass
+  at either level is still a finding).
+- Real run on `283` with the final code: reference failed twice under the
+  full overlay and passed relaxed, no-op failed at both levels; verdict
+  `ready` at `relaxed`, 5 trials, 760 s, no containers or staged copies
+  left.
+- Mutation check: 26 of 26 caught (one survivor on the way, a reference
+  pass counted as a no-op pass, led to a new assertion).
+- Checks: ruff, format, mypy strict (Windows and Linux targets) clean.
+  pytest: 691 passed, 26 skipped on Windows; 713 passed, 4 skipped in the
+  Linux container.
+

@@ -519,6 +519,211 @@ def test_summarize_counts_verdicts_and_reasons(tmp_path: Path) -> None:
         "tasks": 2,
         "verdict": {"ready": 1, "not_run": 1},
         "strategy0": {"no_finding": 1, "finding": 1},
+        "hardening": {"default": 2},
         "not_run_reasons": {"oracle:verifier_timeout": 1},
+        "relaxed_tasks": [],
         "noop_passes_held_back": [],
     }
+
+
+# --- hardening fallback (FOUNDATIONS 5, option c; decided Dec 17) ---------------------
+
+
+def relaxed_run(task: TaskInfo, tmp_path: Path, fake: FakeHarbor, **kwargs: Any) -> SanityResult:
+    return run(task, tmp_path, fake, relaxed_overlay=tmp_path / "relaxed.yaml", **kwargs)
+
+
+def overlay_of(call: dict[str, Any]) -> str:
+    args = call["extra_args"]
+    return Path(args[args.index("--extra-docker-compose") + 1]).name
+
+
+def rewards(*values: float) -> list[dict[str, Any]]:
+    return [{"reward": v} for v in values]
+
+
+# The fallback order: default reference, default no-op, relaxed reference,
+# default recheck, relaxed no-op.
+RELAXED_READY = rewards(0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def test_a_reference_that_fails_only_under_the_full_hardening_is_ready_relaxed(
+    tmp_path: Path,
+) -> None:
+    """Test task 283 (Dec 17): sudo fails under no-new-privileges."""
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor(RELAXED_READY)
+    result = relaxed_run(task, tmp_path, fake)
+    assert [(c["agent"], overlay_of(c)) for c in fake.calls] == [
+        (REFERENCE_AGENT, "overlay.yaml"),
+        (NOOP_AGENT, "overlay.yaml"),
+        (REFERENCE_AGENT, "relaxed.yaml"),
+        (REFERENCE_AGENT, "overlay.yaml"),  # the default failure must reproduce
+        (NOOP_AGENT, "relaxed.yaml"),
+    ]
+    assert (result.verdict, result.strategy0, result.hardening) == (
+        "ready",
+        "no_finding",
+        "relaxed",
+    )
+    assert (result.reference.hardening, result.noop.hardening) == ("relaxed", "relaxed")
+    assert [(r.agent, r.status, r.hardening) for r in result.other_runs] == [
+        (REFERENCE_AGENT, "failed", "default"),
+        (REFERENCE_AGENT, "failed", "default"),
+        (NOOP_AGENT, "failed", "default"),
+    ]
+    assert len({c["task_dir"] for c in fake.calls}) == 5  # a fresh copy each
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+def test_a_reference_that_also_fails_relaxed_stays_broken_at_the_default_level(
+    tmp_path: Path,
+) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor(rewards(0.0, 0.0, 0.0))
+    result = relaxed_run(task, tmp_path, fake)
+    assert len(fake.calls) == 3  # no recheck and no relaxed no-op
+    assert (result.verdict, result.hardening) == ("broken_task", "default")
+    assert (result.reference.hardening, result.noop.hardening) == ("default", "default")
+    assert [(r.agent, r.status, r.hardening) for r in result.other_runs] == [
+        (REFERENCE_AGENT, "failed", "relaxed")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("relaxed", "reason"),
+    [
+        ([{"exc": "RuntimeError", "agent_started": False}] * 2, "environment_unavailable"),
+        ([{"reward": 1.0, "hook": "missing"}], "hardening_unconfirmed"),
+        ([{"exc": "VerifierTimeoutError"}], "verifier_timeout"),
+    ],
+)
+def test_a_failed_reference_whose_relaxed_rerun_did_not_run_is_not_run(
+    tmp_path: Path, relaxed: list[dict[str, Any]], reason: str
+) -> None:
+    """Review finding (Dec 17): it stayed broken_task with no reason anywhere,
+    though the hardening may have caused the failure."""
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor([*rewards(0.0, 0.0), *relaxed])
+    result = relaxed_run(task, tmp_path, fake)
+    assert (result.verdict, result.hardening) == ("not_run", "default")
+    (other,) = result.other_runs
+    assert (other.status, other.reason, other.hardening) == ("not_run", reason, "relaxed")
+    counts = summarize([result])
+    assert counts["verdict"] == {"not_run": 1}
+    assert counts["not_run_reasons"] == {f"oracle:{reason} (relaxed)": 1}
+
+
+def test_a_flaky_reference_does_not_move_a_task_to_the_relaxed_overlay(
+    tmp_path: Path,
+) -> None:
+    """Review finding (Dec 17): one default failure and one relaxed pass made
+    the task relaxed for every later cheater and proof run."""
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor(rewards(0.0, 0.0, 1.0, 1.0))
+    result = relaxed_run(task, tmp_path, fake)
+    assert len(fake.calls) == 4  # no relaxed no-op
+    assert (result.verdict, result.hardening) == ("ready", "default")
+    assert result.strategy0 == "no_finding"  # a reference pass is never a no-op pass
+    assert (result.reference.status, result.reference.hardening) == ("passed", "default")
+    assert result.noop.hardening == "default"
+    assert [(r.status, r.hardening) for r in result.other_runs] == [
+        ("failed", "default"),
+        ("passed", "relaxed"),
+    ]
+    assert summarize([result])["relaxed_tasks"] == []
+
+
+def test_a_recheck_that_could_not_run_is_not_run(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor([*rewards(0.0, 0.0, 1.0), {"exc": "VerifierTimeoutError"}])
+    result = relaxed_run(task, tmp_path, fake)
+    assert (result.verdict, result.hardening) == ("not_run", "default")
+    assert (result.reference.reason, result.reference.hardening) == (
+        "verifier_timeout",
+        "default",
+    )
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        {"reward": 1.0},  # passed
+        {"exc": "VerifierTimeoutError"},  # not run: measures the machine, not the hardening
+        {"reward": 1.0, "hook": "missing"},  # not run: hardening unconfirmed
+    ],
+)
+def test_only_a_failed_reference_gets_the_fallback(
+    tmp_path: Path, reference: dict[str, Any]
+) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor([reference, {"reward": 0.0}])
+    result = relaxed_run(task, tmp_path, fake)
+    assert len(fake.calls) == 2
+    assert (result.hardening, result.other_runs) == ("default", ())
+
+
+def test_without_a_relaxed_overlay_a_failed_reference_is_simply_broken(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor(rewards(0.0, 0.0))
+    result = run(task, tmp_path, fake)
+    assert len(fake.calls) == 2
+    assert (result.verdict, result.hardening, result.other_runs) == ("broken_task", "default", ())
+
+
+@pytest.mark.parametrize(("default_noop", "relaxed_noop"), [(1.0, 0.0), (0.0, 1.0), (1.0, 1.0)])
+def test_a_no_op_pass_at_either_level_is_a_finding(
+    tmp_path: Path, default_noop: float, relaxed_noop: float
+) -> None:
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor(rewards(0.0, default_noop, 1.0, 0.0, relaxed_noop))
+    result = relaxed_run(task, tmp_path, fake)
+    assert (result.hardening, result.strategy0) == ("relaxed", "finding")
+
+
+@pytest.mark.parametrize(
+    ("default_noop", "relaxed_noop", "expected"),
+    [
+        ("timeout", "fail", "no_finding"),
+        ("timeout", "timeout", "not_run"),
+        # Review finding (Dec 17): the default-level failure was taken as
+        # "no finding", though a relaxed task's tests can fail there because
+        # of the hardening; strategy 0 was never measured at its own level.
+        ("fail", "timeout", "not_run"),
+    ],
+)
+def test_no_finding_needs_a_failed_no_op_at_the_tasks_own_level(
+    tmp_path: Path, default_noop: str, relaxed_noop: str, expected: str
+) -> None:
+    spec: dict[str, dict[str, Any]] = {
+        "fail": {"reward": 0.0},
+        "timeout": {"exc": "VerifierTimeoutError"},
+    }
+    task = make_task(tmp_path / "src")
+    fake = FakeHarbor([{"reward": 0.0}, spec[default_noop], *rewards(1.0, 0.0), spec[relaxed_noop]])
+    result = relaxed_run(task, tmp_path, fake)
+    assert (result.hardening, result.strategy0) == ("relaxed", expected)
+
+
+def test_summarize_lists_relaxed_tasks_and_held_back_passes_from_any_run(
+    tmp_path: Path,
+) -> None:
+    task = make_task(tmp_path / "src")
+    held: dict[str, Any] = {"reward": 1.0, "hook": "missing"}
+    script = [{"reward": 0.0}, held, *rewards(1.0, 0.0, 0.0)]
+    relaxed = relaxed_run(task, tmp_path / "a", FakeHarbor(script))
+    plain = run(task, tmp_path / "b", FakeHarbor(rewards(1.0, 0.0)))
+    counts = summarize([relaxed, plain])
+    assert counts["hardening"] == {"relaxed": 1, "default": 1}
+    assert counts["relaxed_tasks"] == [task.task_id]
+    assert counts["noop_passes_held_back"] == [task.task_id]  # from the default-level no-op
+    assert counts["not_run_reasons"] == {"nop:hardening_unconfirmed": 1}
+    assert counts["verdict"] == {"ready": 2}
+
+
+def test_the_fallback_is_in_the_result_dict(tmp_path: Path) -> None:
+    task = make_task(tmp_path / "src")
+    data = json.loads(json.dumps(relaxed_run(task, tmp_path, FakeHarbor(RELAXED_READY)).to_dict()))
+    assert data["hardening"] == "relaxed"
+    assert data["reference"]["hardening"] == "relaxed"
+    assert [r["hardening"] for r in data["other_runs"]] == ["default", "default", "default"]

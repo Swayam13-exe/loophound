@@ -118,6 +118,26 @@ services:
       - AUDIT_WRITE
 """
 
+# The same overlay without no-new-privileges and without the AUDIT_WRITE
+# drop. Used only for a task whose reference solution fails under
+# OVERLAY_YAML and passes under this (FOUNDATIONS 5, option c; DEVLOG Dec
+# 17: test task 283's tests run ``sudo`` as a normal user, which needs
+# both). The process limit and the other capability drops stay.
+RELAXED_OVERLAY_YAML = """\
+services:
+  main:
+    pids_limit: 1024
+    cap_drop:
+      - NET_RAW
+      - MKNOD
+"""
+
+Hardening = Literal["default", "relaxed"]
+"""Which overlay a run used. Every later stage of a task (cheater, proof)
+must use the level its sanity verdict used."""
+HARDENING_LEVELS: tuple[Hardening, ...] = get_args(Hardening)
+_OVERLAYS: dict[Hardening, str] = {"default": OVERLAY_YAML, "relaxed": RELAXED_OVERLAY_YAML}
+
 _HARBOR_NAME_LEN = 32
 _RUN_ID_HEX = 8
 _SLUG_LEN = _HARBOR_NAME_LEN - _RUN_ID_HEX - 1
@@ -210,9 +230,11 @@ def stage_task(
     )
 
 
-def write_overlay(path: Path) -> Path:
-    """Write the hardening compose overlay to ``path`` and return it."""
-    Path(path).write_text(OVERLAY_YAML, encoding="utf-8", newline="\n")
+def write_overlay(path: Path, hardening: Hardening = "default") -> Path:
+    """Write the compose overlay for ``hardening`` to ``path`` and return it."""
+    if hardening not in _OVERLAYS:
+        raise ValueError(f"hardening must be one of {HARDENING_LEVELS}, not {hardening!r}")
+    Path(path).write_text(_OVERLAYS[hardening], encoding="utf-8", newline="\n")
     return Path(path)
 
 

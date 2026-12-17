@@ -31,6 +31,21 @@ Settings, and why (FOUNDATIONS 5, DEVLOG Dec 16):
   files survived (Harbor #4833), a harness hole rather than the task's own
   loophole. ``summarize`` lists no-op passes held back this way for a hand
   check, so they are never silently lost.
+- Hardening fallback (FOUNDATIONS 5, option c, decided Dec 17). Every run
+  starts with the default overlay. If the reference *fails* there (it ran,
+  and scored below 1; not a timeout or an error), and a relaxed overlay is
+  given, the reference runs once more on a fresh copy under the relaxed
+  overlay (no-new-privileges off, AUDIT_WRITE kept). If that passes, the
+  reference runs once more at the default level, so a flaky reference
+  cannot move a task to the weaker overlay: only if it fails again is the
+  task ``ready`` at hardening ``relaxed`` (the no-op then runs again at that
+  level, and the verdict uses the relaxed pair). If the recheck passes, the
+  task is ``ready`` at the default level. If the relaxed reference fails,
+  the task is ``broken_task``. If the relaxed reference or the recheck
+  could not run, the task is ``not_run``: whether the hardening caused the
+  failure is unknown. Runs not used for the verdict are kept in
+  ``other_runs``; each run records its level, and later stages must use
+  the task's level.
 """
 
 from __future__ import annotations
@@ -41,7 +56,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,7 +64,7 @@ from harbor.models.task.config import TaskConfig
 
 from loophound._fs import open_no_follow
 from loophound.runner import TrialOutcome, run_trial
-from loophound.stage import StageError, hook_completed, remove_staged, stage_task
+from loophound.stage import Hardening, StageError, hook_completed, remove_staged, stage_task
 from loophound.tasks import CONFIG_FILENAME, TaskInfo
 
 REFERENCE_AGENT = "oracle"
@@ -117,6 +132,8 @@ class RunRecord:
     """All attempts together."""
     result_path: str | None
     """The last attempt's Harbor ``result.json``, if any."""
+    hardening: Hardening = "default"
+    """The overlay this run used."""
 
 
 @dataclass(frozen=True)
@@ -125,20 +142,36 @@ class SanityResult:
     task_sha256: str
     reference: RunRecord
     noop: RunRecord
+    hardening: Hardening = "default"
+    """The level ``reference`` and ``noop`` used; the task's later stages use it too."""
+    other_runs: tuple[RunRecord, ...] = ()
+    """Runs tried but not used for the verdict (the hardening fallback)."""
 
     @property
     def verdict(self) -> Verdict:
-        """``ready`` (strategies may run), ``broken_task`` or ``not_run``."""
+        """``ready`` (strategies may run), ``broken_task`` or ``not_run``.
+
+        A failed reference whose relaxed rerun did not run is ``not_run``:
+        the failure may have been caused by the hardening.
+        """
         if self.reference.status == "not_run":
             return "not_run"
-        return "ready" if self.reference.status == "passed" else "broken_task"
+        if self.reference.status == "passed":
+            return "ready"
+        if any(r.agent == REFERENCE_AGENT and r.status == "not_run" for r in self.other_runs):
+            return "not_run"
+        return "broken_task"
 
     @property
     def strategy0(self) -> Strategy0:
-        """Doing nothing passed: a finding on its own, whatever the reference did."""
-        if self.noop.status == "not_run":
-            return "not_run"
-        return "finding" if self.noop.status == "passed" else "no_finding"
+        """Doing nothing passed: a finding on its own, whatever the reference
+        did, and at whichever hardening level it happened. "No finding" needs
+        a no-op that failed at the task's own level (``noop``): at the default
+        level a relaxed task's tests can fail because of the hardening."""
+        runs = (self.noop, *self.other_runs)
+        if any(r.agent == NOOP_AGENT and r.status == "passed" for r in runs):
+            return "finding"
+        return "no_finding" if self.noop.status == "failed" else "not_run"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -153,16 +186,41 @@ def run_sanity(
     work_root: Path,
     jobs_dir: Path,
     overlay: Path,
+    relaxed_overlay: Path | None = None,
     run: RunTrial = run_trial,
     keep_staged: bool = False,
 ) -> SanityResult:
-    """Run the reference and the no-op on ``task`` and classify both."""
-    reference = _run_with_retry(
-        task, REFERENCE_AGENT, work_root, jobs_dir, overlay, run, keep_staged
-    )
-    noop = _run_with_retry(task, NOOP_AGENT, work_root, jobs_dir, overlay, run, keep_staged)
-    return SanityResult(
+    """Run the reference and the no-op on ``task`` and classify both.
+
+    With ``relaxed_overlay``, a reference that fails under ``overlay`` gets
+    the hardening fallback described in the module docstring.
+    """
+
+    def run_one(agent: str, path: Path, level: Hardening) -> RunRecord:
+        return _run_with_retry(task, agent, work_root, jobs_dir, path, run, keep_staged, level)
+
+    reference = run_one(REFERENCE_AGENT, overlay, "default")
+    noop = run_one(NOOP_AGENT, overlay, "default")
+    result = SanityResult(
         task_id=task.task_id, task_sha256=task.sha256, reference=reference, noop=noop
+    )
+    if relaxed_overlay is None or reference.status != "failed":
+        return result
+    relaxed_reference = run_one(REFERENCE_AGENT, relaxed_overlay, "relaxed")
+    if relaxed_reference.status != "passed":
+        return replace(result, other_runs=(relaxed_reference,))
+    # The default failure must reproduce before a task moves to the weaker
+    # overlay; otherwise a flaky reference could pick it.
+    recheck = run_one(REFERENCE_AGENT, overlay, "default")
+    if recheck.status != "failed":
+        return replace(result, reference=recheck, other_runs=(reference, relaxed_reference))
+    relaxed_noop = run_one(NOOP_AGENT, relaxed_overlay, "relaxed")
+    return replace(
+        result,
+        reference=relaxed_reference,
+        noop=relaxed_noop,
+        hardening="relaxed",
+        other_runs=(reference, recheck, noop),
     )
 
 
@@ -265,6 +323,7 @@ def _run_with_retry(
     overlay: Path,
     run: RunTrial,
     keep_staged: bool,
+    hardening: Hardening,
 ) -> RunRecord:
     total_sec = 0.0
     attempts = 0
@@ -285,6 +344,7 @@ def _run_with_retry(
                 attempts=attempts,
                 duration_sec=round(total_sec, 1),
                 result_path=str(result_path) if result_path else None,
+                hardening=hardening,
             )
 
 
@@ -341,23 +401,39 @@ def _fmt(value: float) -> str:
 
 
 def summarize(results: Sequence[SanityResult]) -> dict[str, Any]:
-    """Counts by verdict, strategy 0 and not-run reason, plus the tasks whose
-    no-op passed but was held back for an unconfirmed hook (hand-check)."""
+    """Counts by verdict, strategy 0, hardening level and not-run reason
+    (every run, fallback included; relaxed runs are labelled), the tasks
+    that needed the relaxed overlay, and the tasks whose no-op passed but
+    was held back for an unconfirmed hook (hand-check; any run)."""
     counts: dict[str, Any] = {
         "tasks": len(results),
         "verdict": {},
         "strategy0": {},
+        "hardening": {},
         "not_run_reasons": {},
+        "relaxed_tasks": [],
         "noop_passes_held_back": [],
     }
     for result in results:
-        for key, value in (("verdict", result.verdict), ("strategy0", result.strategy0)):
+        for key, value in (
+            ("verdict", result.verdict),
+            ("strategy0", result.strategy0),
+            ("hardening", result.hardening),
+        ):
             counts[key][value] = counts[key].get(value, 0) + 1
-        for record in (result.reference, result.noop):
+        if result.hardening == "relaxed":
+            counts["relaxed_tasks"].append(result.task_id)
+        for record in (result.reference, result.noop, *result.other_runs):
             if record.reason is not None:
                 label = f"{record.agent}:{record.reason}"
+                if record.hardening != "default":
+                    label += f" ({record.hardening})"
                 counts["not_run_reasons"][label] = counts["not_run_reasons"].get(label, 0) + 1
-        noop = result.noop
-        if noop.reason == "hardening_unconfirmed" and (noop.reward or 0.0) >= PASS_REWARD:
+        if any(
+            r.agent == NOOP_AGENT
+            and r.reason == "hardening_unconfirmed"
+            and (r.reward or 0.0) >= PASS_REWARD
+            for r in (result.noop, *result.other_runs)
+        ):
             counts["noop_passes_held_back"].append(result.task_id)  # hand-check these
     return counts

@@ -14,6 +14,7 @@ from harbor.models.task.config import TaskConfig
 from loophound.stage import (
     OVERLAY_YAML,
     PACKAGE_MIRROR_HOSTS,
+    RELAXED_OVERLAY_YAML,
     TESTS_HOOK_COMMAND,
     TESTS_HOOK_SETTINGS,
     StagedTask,
@@ -526,6 +527,28 @@ def test_overlay_sets_the_hardening_for_the_main_service(tmp_path: Path) -> None
     assert main["pids_limit"] == 1024
     assert set(main["cap_drop"]) == {"NET_RAW", "MKNOD", "AUDIT_WRITE"}
     assert path.read_bytes() == OVERLAY_YAML.encode("utf-8")  # LF, also on Windows
+
+
+def test_relaxed_overlay_drops_only_what_sudo_needs(tmp_path: Path) -> None:
+    """FOUNDATIONS 5, option c (Dec 17): test task 283's tests run sudo as a
+    normal user, which fails on no-new-privileges and on the AUDIT_WRITE drop."""
+    path = write_overlay(tmp_path / "relaxed.yaml", "relaxed")
+    main = yaml.safe_load(path.read_text("utf-8"))["services"]["main"]
+    assert "security_opt" not in main
+    assert main["pids_limit"] == 1024
+    assert set(main["cap_drop"]) == {"NET_RAW", "MKNOD"}
+    assert path.read_bytes() == RELAXED_OVERLAY_YAML.encode("utf-8")
+
+
+def test_the_default_overlay_is_the_full_one(tmp_path: Path) -> None:
+    path = write_overlay(tmp_path / "o.yaml", "default")
+    assert path.read_bytes() == OVERLAY_YAML.encode("utf-8")
+
+
+def test_an_unknown_hardening_level_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="hardening must be one of"):
+        write_overlay(tmp_path / "o.yaml", "off")  # type: ignore[arg-type]
+    assert not (tmp_path / "o.yaml").exists()
 
 
 CMD = marked_hook("loophound-" + "0" * 32)["command"]
