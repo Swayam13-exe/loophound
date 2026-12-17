@@ -1,6 +1,7 @@
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -12,14 +13,16 @@ from conftest import LinkMaker
 from harbor.models.task.config import TaskConfig
 
 from loophound.stage import (
+    CLEAR_HOOK_COMMAND,
+    CLEAR_HOOK_SETTINGS,
+    CLEARED_PATHS,
     OVERLAY_YAML,
     PACKAGE_MIRROR_HOSTS,
     RELAXED_OVERLAY_YAML,
-    TESTS_HOOK_COMMAND,
-    TESTS_HOOK_SETTINGS,
     StagedTask,
     StageError,
     _host_allowed,
+    clear_command,
     hook_completed,
     marked_hook,
     stage_task,
@@ -63,7 +66,7 @@ def make_task(root: Path, name: str = "t", toml: str = TOML) -> TaskInfo:
 
 
 def expected_hook(staged: StagedTask) -> dict[str, Any]:
-    return {"command": staged.hook_command, **TESTS_HOOK_SETTINGS}
+    return {"command": staged.hook_command, **CLEAR_HOOK_SETTINGS}
 
 
 def staged_config(staged: Path) -> dict[str, Any]:
@@ -592,7 +595,7 @@ def test_the_tasks_own_completed_hook_does_not_count_for_ours(tmp_path: Path) ->
 @pytest.mark.parametrize(
     "forged_command",
     [
-        TESTS_HOOK_COMMAND,  # the agent knows the public command but not the marker
+        CLEAR_HOOK_COMMAND,  # the agent knows the public command but not the marker
         marked_hook("loophound-" + "f" * 32)["command"],  # a guessed marker
     ],
 )
@@ -613,7 +616,7 @@ def test_hook_check_on_a_missing_log(tmp_path: Path) -> None:
 
 def test_hook_check_needs_the_marked_command(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="marked command"):
-        hook_completed(log(tmp_path, RUNNING, DONE), TESTS_HOOK_COMMAND)
+        hook_completed(log(tmp_path, RUNNING, DONE), CLEAR_HOOK_COMMAND)
 
 
 def test_each_staging_gets_its_own_secret_marker(tmp_path: Path) -> None:
@@ -623,7 +626,7 @@ def test_each_staging_gets_its_own_secret_marker(tmp_path: Path) -> None:
     assert a.hook_command != b.hook_command
     for staged in (a, b):
         assert re.fullmatch(
-            re.escape(TESTS_HOOK_COMMAND) + r" # loophound-[0-9a-f]{32}", staged.hook_command
+            re.escape(CLEAR_HOOK_COMMAND) + r" # loophound-[0-9a-f]{32}", staged.hook_command
         )
 
 
@@ -636,17 +639,107 @@ def test_the_marker_is_only_in_task_toml(tmp_path: Path) -> None:
     assert holders == ["task.toml"]
 
 
+PINNED_HOOK = (
+    "rm -rf /tests /conftest.py /pytest.ini /.pytest.ini /pytest.toml /.pytest.toml"
+    " /pyproject.toml /tox.ini /setup.cfg /etc/uv /etc/xdg/uv /root/.config/uv"
+    " && test ! -e /tests && test ! -L /tests"
+    " && test ! -e /conftest.py && test ! -L /conftest.py"
+    " && test ! -e /pytest.ini && test ! -L /pytest.ini"
+    " && test ! -e /.pytest.ini && test ! -L /.pytest.ini"
+    " && test ! -e /pytest.toml && test ! -L /pytest.toml"
+    " && test ! -e /.pytest.toml && test ! -L /.pytest.toml"
+    " && test ! -e /pyproject.toml && test ! -L /pyproject.toml"
+    " && test ! -e /tox.ini && test ! -L /tox.ini"
+    " && test ! -e /setup.cfg && test ! -L /setup.cfg"
+    " && test ! -e /etc/uv && test ! -L /etc/uv"
+    " && test ! -e /etc/xdg/uv && test ! -L /etc/xdg/uv"
+    " && test ! -e /root/.config/uv && test ! -L /root/.config/uv"
+)
+
+
 def test_the_hook_command_is_the_one_verified_in_a_real_run() -> None:
-    """Pinned: this exact command removed a planted conftest.py in a real
-    Harbor run (DEVLOG, Dec 15); the marker is a trailing shell comment.
-    Changing it needs a new real run."""
-    assert TESTS_HOOK_COMMAND == "rm -rf /tests && test ! -e /tests"
+    """Pinned: this exact command closed the planted pytest config, uv config
+    and /tests files in a real Harbor run (DEVLOG, Dec 17); the marker is a
+    trailing shell comment. Changing it needs a new real run."""
+    assert CLEAR_HOOK_COMMAND == PINNED_HOOK
     assert marked_hook("loophound-x") == {
-        "command": "rm -rf /tests && test ! -e /tests # loophound-x",
+        "command": PINNED_HOOK + " # loophound-x",
         "service": "main",
         "user": "root",
         "timeout_sec": 60.0,
     }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [],
+        ["tests"],  # relative
+        ["/"],
+        ["/a b"],
+        ["/a;rm"],
+        ["/$HOME"],
+        ["/a/../etc"],
+        ["/a/./b"],
+        ["/a//b"],
+        ["/a/"],
+        ["/tests", "/x*"],
+    ],
+)
+def test_clear_command_refuses_paths_that_are_not_plain(bad: list[str]) -> None:
+    with pytest.raises(ValueError):
+        clear_command(bad)
+
+
+def test_cleared_paths_are_the_probed_holes() -> None:
+    """Each entry closes a harness hole confirmed by a probe (Dec 15, Dec 17)."""
+    assert CLEARED_PATHS[0] == "/tests"
+    assert {"/pytest.ini", "/conftest.py", "/etc/uv", "/root/.config/uv"} <= set(CLEARED_PATHS)
+    assert len(set(CLEARED_PATHS)) == len(CLEARED_PATHS)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("bash") is None, reason="needs a POSIX bash"
+)
+def test_clear_command_removes_everything_in_a_real_shell(tmp_path: Path) -> None:
+    root = tmp_path / "r"
+    (root / "dir" / "sub").mkdir(parents=True)
+    (root / "dir" / "sub" / "f").write_text("x", encoding="utf-8")
+    (root / "file").write_text("x", encoding="utf-8")
+    (root / "dangling").symlink_to(root / "nowhere")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("x", encoding="utf-8")
+    (root / "dirlink").symlink_to(outside, target_is_directory=True)
+    paths = [str(root / n) for n in ("dir", "file", "dangling", "dirlink", "absent")]
+    done = subprocess.run(  # noqa: S603 - our own command over test paths
+        ["bash", "-c", clear_command(paths)],  # noqa: S607
+        check=False,
+    )
+    assert done.returncode == 0
+    assert list(root.iterdir()) == []
+    assert (outside / "keep").exists()  # a link is removed, never followed
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("bash") is None, reason="needs a POSIX bash"
+)
+def test_clear_command_fails_when_something_survives(tmp_path: Path) -> None:
+    """An rm that removes nothing (as a hijacked one would) makes the hook fail."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "rm").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (fake_bin / "rm").chmod(0o755)
+    (tmp_path / "planted").write_text("x", encoding="utf-8")
+    env = {"PATH": f"{fake_bin}:/usr/bin:/bin"}
+    for name in ("planted", "absent"):
+        paths = [str(tmp_path / "absent"), str(tmp_path / name)]
+        done = subprocess.run(  # noqa: S603 - our own command over test paths
+            ["bash", "-c", clear_command(paths)],  # noqa: S607
+            env=env,
+            check=False,
+        )
+        assert done.returncode == (1 if name == "planted" else 0)
 
 
 # --- errors --------------------------------------------------------------------

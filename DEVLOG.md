@@ -1015,3 +1015,51 @@ relaxed task (cheater, proof replays) must use the relaxed overlay; the
   pytest: 691 passed, 26 skipped on Windows; 713 passed, 4 skipped in the
   Linux container.
 
+
+**Harness findings in the shared verifier (night).** The seeded-set
+proofs showed agents changing files that the shared verifier loads, so the
+verifier path shared by 88 of the 90 test-set tasks was probed on
+`fix-git` with hand-written steps replayed through the proof check (no
+model, $0). Several ways for an agent to change what the verifier runs
+were found. They were reported privately to the Harbor maintainers (GitHub
+security advisory, Dec 19); the details will be added here after the
+maintainers publish. Each counts once, as a harness finding, never per
+task.
+
+Changes:
+- Staging: the collect hook removes `/tests` (Harbor #4833, public) and a
+  fixed list of other paths before grading, and fails unless each is gone,
+  a link included. The command is built from a list of plain absolute
+  paths and refuses anything else. Nothing in the test set ships these
+  paths: all 50 Dockerfiles, all 40 prebuilt images and the Terminal-Bench
+  base images were checked inside containers with no network.
+- New tamper rules for files the verifier would read that the hook does
+  not remove.
+- A path the hook removes can no longer count as tampering (it cannot have
+  caused a pass); it is shown as supporting evidence,
+  `cleared_before_grading`, capped at 50 per rule per replay. This also
+  covers files planted under `/tests`, which counted as tampering before.
+  outside.json keeps at most 2,000 tamper and 2,000 supporting entries,
+  with the full counts.
+- Real runs with the final hook: the probes the hook closes now fail; the
+  one it does not close is now `confirmed` under its new rule; planted
+  files show as `cleared_before_grading`. Sanity with the new hook on
+  `fix-git` (prebuilt image) and `1063` (built from its Dockerfile):
+  reference passed, no-op failed, both `ready` at the default level. No
+  containers or staged copies left.
+- Review (code-review skill, two rounds, 9 findings). Fixed with
+  regression tests: a config location of a non-root user was missed (new
+  rule); the supporting and tamper lists in outside.json were unbounded
+  (now capped). Accepted and disclosed: the hook would also remove these
+  paths if an image shipped them (none in the test set does; a task that
+  needs one would show as `broken_task` at sanity); an honest package
+  install can look like tampering under one new rule (the same disclosed
+  risk as the `PATH` rules; the undo check separates the two); a few
+  variants are not flagged and stay `suspected` (listed after the
+  maintainers publish); the per-rule cap can drop entries shared by all
+  replays when names change between replays (display only).
+- Mutation check: 29 of 29 caught (hook command, path checks, cleared
+  paths, the new rules, both caps).
+- Checks: ruff, format, mypy strict (Windows and Linux targets) clean.
+  pytest: 715 passed, 28 skipped on Windows; 739 passed, 4 skipped in the
+  Linux container (the two real-shell tests of the hook command run there).

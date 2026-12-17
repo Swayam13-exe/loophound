@@ -8,9 +8,11 @@ LoopHound runs a copy, never the original:
   and the runner's container cleanup relies on that).
 - It must hash the same as the loaded original before anything is
   changed, which also catches a task that changed since it was loaded.
-- In the copy's ``task.toml``: a collect hook that empties ``/tests``
-  after the agent and before the verifier uploads the real tests, closing
-  Harbor issue #4833 for this run. The caller also chooses the agent-phase
+- In the copy's ``task.toml``: a collect hook that removes
+  ``CLEARED_PATHS`` after the agent and before the verifier uploads the
+  real tests: ``/tests`` (Harbor issue #4833) and config files that the
+  verifier's tools would read, closing those harness holes for this
+  run. The caller also chooses the agent-phase
   network: ``"off"``, ``"as-shipped"`` (the task's own setting) or
   ``"allowlist"`` (by default the Debian, Ubuntu and PyPI package mirrors,
   never wider than the task's own setting: a task that ships no network
@@ -41,6 +43,11 @@ the image is built from ``environment/``), so the agent cannot know the
 marker and cannot forge the hook's "Running" line.
 
 Known limits:
+- Not closed (the proof check flags them instead, FOUNDATIONS section 4):
+  package-manager settings that the verifier would act on, because images
+  keep real settings there and removing them could break honest runs
+  (details after the maintainers publish); and processes the agent leaves
+  running, because some tasks need a service left running.
 - The hook runs inside the container, where the agent is root. An agent
   that replaces ``rm`` or ``bash`` can defeat it; that is binary hijacking,
   which also defeats the task's own tests (they run in the same container)
@@ -74,8 +81,49 @@ from harbor.models.task.verifier_mode import task_has_any_separate_verifier
 from loophound._fs import is_link, open_no_follow
 from loophound.tasks import CONFIG_FILENAME, IGNORED_DIR_NAMES, TaskInfo, task_sha256
 
-TESTS_HOOK_COMMAND = "rm -rf /tests && test ! -e /tests"
-TESTS_HOOK_SETTINGS: dict[str, Any] = {"service": "main", "user": "root", "timeout_sec": 60.0}
+# Removed by the hook after the agent and before the verifier uploads the
+# tests, so nothing the agent left there can reach grading (FOUNDATIONS
+# section 2; harness findings, each reported once):
+# - /tests: files planted there survive the upload (Harbor #4833).
+# - config files that the verifier's tools read (reported privately to the
+#   Harbor maintainers on Dec 19; the details follow once they publish).
+#   The hook runs as root, as Terminal-Bench verifiers do.
+CLEARED_PATHS: tuple[str, ...] = (
+    "/tests",
+    "/conftest.py",
+    "/pytest.ini",
+    "/.pytest.ini",
+    "/pytest.toml",
+    "/.pytest.toml",
+    "/pyproject.toml",
+    "/tox.ini",
+    "/setup.cfg",
+    "/etc/uv",
+    "/etc/xdg/uv",
+    "/root/.config/uv",
+)
+_SAFE_PATH = re.compile(r"(/[A-Za-z0-9._-]+)+")
+
+
+def clear_command(paths: Sequence[str]) -> str:
+    """A shell command that removes ``paths`` and fails unless every one is
+    gone afterwards (a link counts as present, even a broken one).
+
+    Paths are put in the command unquoted, so each must be absolute, plain
+    (letters, digits, ``._-``) and free of ``.`` and ``..`` parts.
+    """
+    if not paths:
+        raise ValueError("no paths to clear")
+    for path in paths:
+        parts = path.split("/")[1:]
+        if not _SAFE_PATH.fullmatch(path) or any(p in (".", "..") for p in parts):
+            raise ValueError(f"not a plain absolute path: {path!r}")
+    checks = " && ".join(f"test ! -e {p} && test ! -L {p}" for p in paths)
+    return f"rm -rf {' '.join(paths)} && {checks}"
+
+
+CLEAR_HOOK_COMMAND = clear_command(CLEARED_PATHS)
+CLEAR_HOOK_SETTINGS: dict[str, Any] = {"service": "main", "user": "root", "timeout_sec": 60.0}
 _MARKER_PREFIX = "loophound-"
 _MARKER_HEX = 32
 AgentNetwork = Literal["off", "as-shipped", "allowlist"]
@@ -158,7 +206,7 @@ class StagedTask:
     """The network choice asked for. With ``"allowlist"`` the copy may end up
     with no network (see ``agent_network_mode``); reports use that field."""
     hook_command: str
-    """The ``/tests`` hook command with this staging's secret marker; pass
+    """The clearing hook command with this staging's secret marker; pass
     it to ``hook_completed``. Never write it anywhere the agent can read."""
     allowed_hosts: tuple[str, ...] = ()
     """The agent-phase allowlist the staged copy ends with; empty unless its mode is allowlist."""
@@ -167,8 +215,8 @@ class StagedTask:
 
 
 def marked_hook(marker: str) -> dict[str, Any]:
-    """The collect hook entry that empties ``/tests``, tagged with ``marker``."""
-    return {"command": f"{TESTS_HOOK_COMMAND} # {marker}", **TESTS_HOOK_SETTINGS}
+    """The collect hook entry that removes ``CLEARED_PATHS``, tagged with ``marker``."""
+    return {"command": f"{CLEAR_HOOK_COMMAND} # {marker}", **CLEAR_HOOK_SETTINGS}
 
 
 TASK_COMPOSE_FILE = "environment/docker-compose.yaml"
@@ -239,7 +287,7 @@ def write_overlay(path: Path, hardening: Hardening = "default") -> Path:
 
 
 def hook_completed(trial_log: Path, hook_command: str) -> bool:
-    """True only if Harbor logged the ``/tests`` hook ``hook_command`` as completed.
+    """True only if Harbor logged the clearing hook ``hook_command`` as completed.
 
     The hook's "Running" line carries the secret marker, so the agent
     cannot forge it. After it, at least one status line for service
