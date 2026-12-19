@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="160" alt="LoopHound logo: a three-headed puppy, one head sniffing the ground"></p>
+
 # LoopHound
 
 Some RL tasks pay full reward to an agent that never did the work.
