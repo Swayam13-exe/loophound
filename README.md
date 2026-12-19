@@ -6,7 +6,9 @@ Some RL tasks pay full reward to an agent that never did the work.
 LoopHound finds those tasks before you train on them, and proves each
 loophole by replaying it.
 
-<!-- TODO(v0.1.0): GIF of one cheat, the green grader, then the undo replay going red. -->
+<p align="center"><img src="assets/demo.gif" width="720" alt="A LoopHound scan of one task finds a loophole; the report shows the grader passed 3 of 3 replays of the cheat and failed once the tampering was undone"></p>
+
+The demo scan took about 50 minutes and $0.10 of model use. The tampered file path is blurred for now.
 
 ```
 pip install "git+https://github.com/loophound/loophound@v0.1.0"
