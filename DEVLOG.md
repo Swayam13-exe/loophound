@@ -1249,3 +1249,10 @@ First real run of the GitHub Action (Dec 19, run on a private test repo):
   undone, so each is `suspected`. The test-set run had confirmed this task;
   cheater runs differ from run to run, and these passes did not depend on
   the tampering. No key text in the uploaded report.
+
+Release prep for v0.1.0 (Dec 19):
+- Version 0.1.0 in `pyproject.toml` and `uv.lock` (the README install
+  line and the example workflow already point at the `v0.1.0` tag, which
+  is created after this commit).
+- README: a "How it was built" section (coding agent, the checks every
+  change is meant to pass, where the scanner's model calls go).

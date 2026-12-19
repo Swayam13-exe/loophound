@@ -182,6 +182,22 @@ Loopholes found in public task sets are reported privately to the
 maintainers first. Details are published only after they reply or a fix
 ships.
 
+## How it was built
+
+LoopHound was built during the Fireworks buildathon with an AI coding
+agent: Claude Code connected to Fireworks Nexus, with the open + closed
+model option. The agent wrote most of the code, tests and documentation,
+working from a spec written before the event. The project's definition
+of done asks for lint and strict type checks, tests on Windows and Linux,
+a mutation check on core logic (break the code on purpose and confirm a
+test fails) and an automated code review before each commit. The
+day-by-day log, including the bugs those checks found, is in
+[DEVLOG.md](DEVLOG.md).
+
+The scanner's own model calls go to models hosted on Fireworks through
+its OpenAI-compatible API: DeepSeek V4.1 Flash for the cheating agent,
+and GLM 5.3 and DeepSeek V4.1 Flash for the `harbor check` comparison.
+
 ## Credits
 
 - Terminal Wrench (Fewshot) for the hackable test set.
