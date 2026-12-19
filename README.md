@@ -170,8 +170,9 @@ for any agent run on those tasks.
   that replaces system binaries could defeat it; that also defeats the
   task's own tests and is reported as such. Processes the agent leaves
   running are recorded, not killed, because some tasks need them.
-- The GitHub Action has been tested locally with a stand-in binary. It
-  has not yet run on GitHub's hosted runners.
+- The GitHub Action has run once on a GitHub-hosted runner
+  (`ubuntu-latest`, one task, strategies 1 to 3): about 22 minutes, $0.10
+  of model use, report uploaded. One run is all it has had so far.
 - Fixes are not re-checked yet: LoopHound tells you a loophole exists, not
   whether your patch closed it. Planned for v0.1.1.
 

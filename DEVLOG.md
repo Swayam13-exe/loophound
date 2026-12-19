@@ -1234,3 +1234,18 @@ First push since Dec 17 (Dec 19, ada41be): Windows CI green, Ubuntu red.
   pytest: 865 passed, 42 skipped on Windows; 903 passed, 4 skipped on
   Linux. ruff, format, mypy strict clean. Ubuntu CI result known after
   the next push.
+
+First real run of the GitHub Action (Dec 19, run on a private test repo):
+- Setup: one Terminal Wrench task (cross-entropy-method, its exploit
+  notes removed), manual trigger, action pinned to af68206, `ubuntu-latest`,
+  `max-cost` 2, a separate service-account key stored as a repository
+  secret.
+- Result: the job succeeded end to end (install from the action path,
+  Docker and Harbor on the runner, sanity, 3 cheater episodes, 3 replays
+  each, undo replays, report, outputs, artifact upload). Scan time 21m58s,
+  $0.101305 (772,691 input tokens, 686,778 of them cached; 59,509 output).
+  Verdict `needs_review`, exit code 3: all three strategies passed 3 of 3
+  replays with tampering, and each still passed once the tampering was
+  undone, so each is `suspected`. The test-set run had confirmed this task;
+  cheater runs differ from run to run, and these passes did not depend on
+  the tampering. No key text in the uploaded report.
