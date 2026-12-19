@@ -1183,3 +1183,19 @@ Checks: ruff, format, mypy strict (Windows and Linux targets) clean.
 pytest: 861 passed, 41 skipped on Windows; 898 passed, 4 skipped in the
 Linux container (with git installed; the test image lacks it and the
 Terminal Wrench reader tests need it).
+
+Windows symlink fix (found from the red CI mark on GitHub, Dec 19):
+- CI had failed on the Windows runner since Dec 17 in one test: a linked
+  steps file was read instead of refused. Locally the test was skipped,
+  because creating symlinks on Windows needs Developer Mode or admin
+  rights; GitHub's runner has them. Windows has no `O_NOFOLLOW`, so every
+  read through `open_no_follow` followed a symlink there.
+- Now, where `O_NOFOLLOW` is missing, the path is checked with `lstat`
+  first (a link or non-file is refused), and after opening, the file must
+  be the one `lstat` saw (same device and file id), so a link swapped in
+  between is refused too. Linux and macOS keep `O_NOFOLLOW` as before.
+- Tests: the old Windows skip is gone (the link fixture skips only where
+  links can't be made), plus tests for the check-first path, a swapped
+  file, and the Windows default. Mutation: 3 of 3 caught. pytest: 864
+  passed, 42 skipped on Windows; 902 passed, 4 skipped on Linux. The
+  Windows CI result itself is known only after the next push.
