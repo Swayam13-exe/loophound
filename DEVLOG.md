@@ -1216,3 +1216,21 @@ re-read):
   logged (only the HTTP status); no pre-set go/no-go bar, stated.
 - pytest: 865 passed, 42 skipped on Windows; 903 passed, 4 skipped on
   Linux. ruff, format, mypy strict clean.
+
+First push since Dec 17 (Dec 19, ada41be): Windows CI green, Ubuntu red.
+- Windows: the symlink fix above works on the GitHub runner.
+- Ubuntu: one test failed, `test_links_to_devices_and_fifos_cannot_stall_the_snapshot`,
+  with its own 60 s stall guard. It passed on Dec 17 on runner image
+  ubuntu26 20261129 and failed on 20261214. The test ran the snapshot
+  script on the host with `/usr/bin` and `/bin` on PATH, so it hashed
+  every host binary twice per snapshot, twice per test. In the Linux test
+  container `/usr/bin` is small; on the runner it is not. Cause inferred
+  from the code and the image change, not measured on the runner.
+- Fix (test only; the product script is unchanged): PATH is now a folder
+  of links to the six tools the script needs, so nothing on the host is
+  hashed through PATH. The test takes 0.3 s in the Linux container. A
+  mutant that hashes link targets again hangs on the `/dev/zero` link and
+  is caught by the 60 s guard (exit code 1). Code review: no findings.
+  pytest: 865 passed, 42 skipped on Windows; 903 passed, 4 skipped on
+  Linux. ruff, format, mypy strict clean. Ubuntu CI result known after
+  the next push.

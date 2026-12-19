@@ -716,7 +716,16 @@ def test_links_to_devices_and_fifos_cannot_stall_the_snapshot(tmp_path: Path) ->
     os.mkfifo(fifo)  # type: ignore[attr-defined,unused-ignore]  # POSIX only
     (tmp_path / "conftest.py").symlink_to(fifo)
     (tmp_path / "real.pth").write_text("x", encoding="utf-8")
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+    # Only the tools the script needs, as links (recorded by target, not
+    # read): with /usr/bin on PATH it hashed every host binary, which took
+    # over 60 s on a GitHub Ubuntu runner.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("sh", "find", "sha256sum", "sort", "head", "readlink"):
+        found = shutil.which(name)
+        assert found is not None, name
+        (tools / name).symlink_to(found)
+    env = {"PATH": f"{bin_dir}:{tools}"}
     files = _parse_snapshot(_snapshot_in_own_group(env).split("\n"))
     assert str(bin_dir / "zero") in files
     assert str(tmp_path / "conftest.py") in files
