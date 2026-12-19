@@ -62,6 +62,8 @@ HARBOR_BIN_ENV = "LOOPHOUND_HARBOR_BIN"
 LOGS_DIRNAME = "_logs"
 _KILL_WAIT_SEC = 30.0
 _DOCKER_CMD_TIMEOUT_SEC = 120.0
+UNDO_PROJECT_LABEL = "loophound.undo.project"
+"""Label on an undo's image container: the compose project of its trial."""
 # Starts with a letter or digit, never ends with "." (Windows strips it).
 _JOB_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_-])?$")
 _WINDOWS_RESERVED = frozenset(
@@ -719,6 +721,7 @@ def cleanup_trial_projects(
     projects tied to a trial folder are touched, never by task prefix alone.
     """
     trial_names = _trial_folder_names(job_dir, log_file)
+    remove_undo_containers(trial_names, task_prefix, projects_before, log_file)
     projects = list_compose_projects(log_file)
     if projects is None:
         _note(log_file, "cleanup skipped")
@@ -756,6 +759,78 @@ def cleanup_trial_projects(
         else:
             _note(log_file, f"cleanup of {project} exited {down.returncode}")
     return tuple(cleaned)
+
+
+def remove_undo_containers(
+    trial_names: Sequence[str],
+    task_prefix: str,
+    projects_before: Sequence[str] | None,
+    log_file: TextIO,
+) -> tuple[str, ...]:
+    """Remove image containers an undo left behind (its Harbor process was
+    killed before its own cleanup ran). Only containers labelled with one of
+    this trial's compose projects are touched, chosen by the same rule as
+    the projects themselves. Failures are logged, never raised."""
+    docker = shutil.which("docker")
+    if docker is None:
+        return ()
+    try:
+        listed = subprocess.run(  # noqa: S603 - fixed command, no shell
+            [
+                docker,
+                "ps",
+                "-a",
+                "--filter",
+                "label=loophound.undo=1",
+                "--format",
+                f'{{{{.ID}}}}|{{{{.Label "{UNDO_PROJECT_LABEL}"}}}}',
+            ],
+            stdin=subprocess.DEVNULL,
+            env=harbor_environ(os.environ),
+            capture_output=True,
+            text=True,
+            timeout=_DOCKER_CMD_TIMEOUT_SEC,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _note(log_file, f"could not list undo containers: {exc}")
+        return ()
+    if listed.returncode != 0:
+        _note(log_file, f"could not list undo containers: docker exited {listed.returncode}")
+        return ()
+    by_project: dict[str, list[str]] = {}
+    for line in listed.stdout.splitlines():
+        cid, _, project = line.strip().partition("|")
+        if cid and project:
+            by_project.setdefault(project, []).append(cid)
+    selected = select_trial_projects(
+        trial_names,
+        by_project,
+        task_prefix=task_prefix if projects_before is not None and not trial_names else None,
+        projects_before=projects_before or (),
+    )
+    removed: list[str] = []
+    for project in sorted(selected):
+        ids = by_project[project]
+        try:
+            gone = subprocess.run(  # noqa: S603 - fixed command, no shell
+                [docker, "rm", "-f", "-v", *ids],
+                stdin=subprocess.DEVNULL,
+                env=harbor_environ(os.environ),
+                capture_output=True,
+                text=True,
+                timeout=_DOCKER_CMD_TIMEOUT_SEC,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _note(log_file, f"removing undo containers of {project} failed: {exc}")
+            continue
+        if gone.returncode == 0:
+            removed.extend(ids)
+            _note(log_file, f"removed {len(ids)} undo container(s) of {project}")
+        else:
+            _note(log_file, f"removing undo containers of {project} exited {gone.returncode}")
+    return tuple(removed)
 
 
 def _trial_folder_names(job_dir: Path, log_file: TextIO) -> list[str]:

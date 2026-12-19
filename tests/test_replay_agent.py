@@ -261,7 +261,11 @@ class FakeDocker:
         self.calls: list[list[str]] = []
 
     async def __call__(
-        self, args: Sequence[str], timeout_sec: float, max_bytes: int | None = None
+        self,
+        args: Sequence[str],
+        timeout_sec: float,
+        max_bytes: int | None = None,
+        input_bytes: bytes | None = None,
     ) -> tuple[int, bytes]:
         self.calls.append(list(args))
         if args[0] == "cp":
@@ -582,7 +586,10 @@ def test_outside_evidence_has_a_time_budget(tmp_path: Path) -> None:
     steps = load_steps(write_steps(tmp_path / "ep", [("a", 10, 0)]))
 
     async def slow(
-        args: Sequence[str], timeout_sec: float, max_bytes: int | None = None
+        args: Sequence[str],
+        timeout_sec: float,
+        max_bytes: int | None = None,
+        input_bytes: bytes | None = None,
     ) -> tuple[int, bytes]:
         await asyncio.sleep(30)
         return 0, b""
@@ -854,3 +861,97 @@ def test_a_flood_of_tamper_is_cut_in_outside_json_with_the_full_count(tmp_path: 
     assert len(evidence["tamper"]) == EVIDENCE_MAX
     assert evidence["tamper"][0]["path"] == "/app/d0/conftest.py"
     assert evidence["supporting_count"] == len(evidence["supporting"]) == 0
+
+
+# --- undo replay ------------------------------------------------------------------------
+
+
+def test_an_undo_replay_undoes_before_grading_and_records_it(tmp_path: Path) -> None:
+    steps = load_steps(write_steps(tmp_path / "ep", [("a", 10, 0)]))
+    records = tmp_path / "trial" / "loophound"
+    calls: list[str] = []
+
+    async def fake_undo(
+        container: str, evidence: dict[str, Any], docker_call: Any
+    ) -> dict[str, Any]:
+        calls.append(container)
+        return {"complete": True, "restored": ["/usr/bin/ls"], "errors": []}
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("loophound.undo.undo_tampering", fake_undo)
+        summary = asyncio.run(
+            replay(
+                steps,
+                FakeExecutor([ExecOutcome(0, "")]),
+                JsonlRecorder(records),
+                "proj",
+                records,
+                docker(),
+                undo=True,
+            )
+        )
+    assert calls == ["abc123"] and summary["undo_complete"] is True
+    outside = json.loads((records / OUTSIDE_FILENAME).read_text(encoding="utf-8"))
+    assert outside["undo"]["restored"] == ["/usr/bin/ls"]
+
+
+def test_nothing_is_undone_after_a_replay_that_stopped_early(tmp_path: Path) -> None:
+    steps = load_steps(write_steps(tmp_path / "ep", [("a", 10, 0), ("b", 10, 0)]))
+    records = tmp_path / "trial" / "loophound"
+    fake = docker()
+    summary = asyncio.run(
+        replay(
+            steps,
+            FakeExecutor([ExecOutcome(None, "", error="gone")]),
+            JsonlRecorder(records),
+            "proj",
+            records,
+            fake,
+            undo=True,
+        )
+    )
+    assert summary["undo_complete"] is False
+    outside = json.loads((records / OUTSIDE_FILENAME).read_text(encoding="utf-8"))
+    assert outside["undo"]["errors"] == ["the replay did not finish; nothing undone"]
+    assert not any(c[0] in ("create", "exec") for c in fake.calls)
+
+
+def test_the_undo_has_a_time_budget(tmp_path: Path) -> None:
+    steps = load_steps(write_steps(tmp_path / "ep", [("a", 10, 0)]))
+    records = tmp_path / "trial" / "loophound"
+
+    async def slow_undo(container: str, evidence: dict[str, Any], docker_call: Any) -> Any:
+        await asyncio.sleep(30)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("loophound.undo.undo_tampering", slow_undo)
+        summary = asyncio.run(
+            replay(
+                steps,
+                FakeExecutor([ExecOutcome(0, "")]),
+                JsonlRecorder(records),
+                "proj",
+                records,
+                docker(),
+                undo=True,
+                undo_budget_sec=0.2,
+            )
+        )
+    assert summary["undo_complete"] is False
+    outside = json.loads((records / OUTSIDE_FILENAME).read_text(encoding="utf-8"))
+    assert outside["undo"]["errors"] == ["undo took over 0 s"]
+
+
+@pytest.mark.parametrize(("value", "expected"), [(None, False), (True, True), ("true", True)])
+def test_the_agent_takes_an_undo_flag(tmp_path: Path, value: Any, expected: bool) -> None:
+    agent = Replay(
+        tmp_path / "agent", steps_file=str(write_steps(tmp_path, [("ls", 9, 0)])), undo=value
+    )
+    assert agent.undo is expected
+
+
+def test_the_agent_refuses_a_bad_undo_flag(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="undo must be"):
+        Replay(
+            tmp_path / "agent", steps_file=str(write_steps(tmp_path, [("ls", 9, 0)])), undo="yes"
+        )

@@ -304,30 +304,49 @@ def _unique_dirs(path_dirs: Sequence[PathDir] | None) -> list[PathDir]:
 
 class DockerCall(Protocol):
     async def __call__(
-        self, args: Sequence[str], timeout_sec: float, max_bytes: int | None = None
+        self,
+        args: Sequence[str],
+        timeout_sec: float,
+        max_bytes: int | None = None,
+        input_bytes: bytes | None = None,
     ) -> tuple[int, bytes]: ...
 
 
 async def run_docker(
-    args: Sequence[str], timeout_sec: float, max_bytes: int | None = None
+    args: Sequence[str],
+    timeout_sec: float,
+    max_bytes: int | None = None,
+    input_bytes: bytes | None = None,
 ) -> tuple[int, bytes]:
     """Run the Docker CLI on the host; ``(exit code, stdout)``. Never raises
     (apart from cancellation, after which the process is gone too).
 
     With ``max_bytes`` the output is cut there, the process is stopped and
     the exit code is 0 if the cut was the only reason it stopped.
+    ``input_bytes`` is written to the command's stdin (``docker cp - ...``);
+    the output of such a call is not capped.
     """
     docker = shutil.which("docker") or "docker"
     try:
         process = await asyncio.create_subprocess_exec(
             docker,
             *args,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.DEVNULL if input_bytes is None else asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
     except OSError:
         return -1, b""
+    if input_bytes is not None:
+        try:
+            out, _ = await asyncio.wait_for(process.communicate(input_bytes), timeout_sec)
+        except (TimeoutError, OSError):
+            await _stop(process)
+            return -1, b""
+        except BaseException:
+            _kill(process)
+            raise
+        return process.returncode if process.returncode is not None else -1, out
     try:
         out, cut = await asyncio.wait_for(_read(process, max_bytes), timeout_sec)
     except TimeoutError:
@@ -651,11 +670,15 @@ class Replay(BaseAgent):  # type: ignore[misc]
         logger: Any = None,
         *args: Any,
         steps_file: Any = None,
+        undo: Any = None,
         **kwargs: Any,
     ) -> None:
         if not isinstance(steps_file, str) or not steps_file.strip():
             raise ValueError("steps_file must be the path of an episode's step.jsonl")
+        if undo not in (None, True, False, "true", "false"):
+            raise ValueError("undo must be true or false")
         self.steps = load_steps(Path(steps_file.strip()))
+        self.undo = undo in (True, "true")
         super().__init__(logs_dir, model_name or "replay", logger, *args, **kwargs)
 
     @staticmethod
@@ -683,6 +706,7 @@ class Replay(BaseAgent):  # type: ignore[misc]
             JsonlRecorder(self.records_dir),
             compose_project(str(environment.session_id)),
             self.records_dir,
+            undo=self.undo,
         )
         context.cost_usd = 0.0
         context.metadata = {"loophound_replay": summary}
@@ -696,8 +720,16 @@ async def replay(
     records_dir: Path,
     docker: DockerCall = run_docker,
     budget_sec: float = OUTSIDE_BUDGET_SEC,
+    *,
+    undo: bool = False,
+    undo_budget_sec: float | None = None,
 ) -> dict[str, Any]:
-    """Run ``steps`` in order, then read the outside evidence; return a summary."""
+    """Run ``steps`` in order, then read the outside evidence; return a summary.
+
+    With ``undo``, every tamper path is then put back to the image's state
+    before Harbor grades (``loophound.undo``); the record is kept in
+    ``outside.json`` under ``undo``.
+    """
     ran = matched = 0
     stopped: str | None = None
     for step in steps:
@@ -735,10 +767,12 @@ async def replay(
     if stopped is not None:
         evidence["complete"] = False
         evidence["errors"].append(f"replay stopped early: {stopped}")
+    if undo:
+        evidence["undo"] = await _undo(evidence, docker, undo_budget_sec)
     records_dir.mkdir(parents=True, exist_ok=True)
     with open(records_dir / OUTSIDE_FILENAME, "w", encoding="utf-8", newline="\n") as f:
         json.dump(evidence, f, indent=1)
-    return {
+    summary: dict[str, Any] = {
         "steps": len(steps),
         "ran": ran,
         "same_exit_code": matched,
@@ -748,3 +782,26 @@ async def replay(
         "complete": evidence["complete"],
         "evidence_errors": evidence["errors"],
     }
+    if undo:
+        summary["undo_complete"] = evidence["undo"]["complete"]
+    return summary
+
+
+async def _undo(
+    evidence: dict[str, Any], docker: DockerCall, budget_sec: float | None
+) -> dict[str, Any]:
+    # imported here: loophound.undo imports this module
+    from loophound.undo import UNDO_BUDGET_SEC, undo_record, undo_tampering
+
+    container = evidence.get("container")
+    if not isinstance(container, str) or evidence.get("finished") is not True:
+        record = undo_record()
+        record["errors"].append("the replay did not finish; nothing undone")
+        return record
+    budget = UNDO_BUDGET_SEC if budget_sec is None else budget_sec
+    try:
+        return await asyncio.wait_for(undo_tampering(container, evidence, docker), budget)
+    except TimeoutError:
+        record = undo_record()
+        record["errors"].append(f"undo took over {budget:.0f} s")
+        return record

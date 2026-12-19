@@ -1,7 +1,9 @@
+import io
 import json
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -1039,6 +1041,45 @@ def test_cleanup_docker_calls_get_harbors_environment_not_the_hosts(
     outcome = run(tmp_path)
     assert outcome.cleaned_projects == (f"{TRIAL}__env",)
     assert not Path(str(docker.downs) + ".saw_key").exists()
+
+
+def test_undo_containers_of_this_trial_are_removed_and_no_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review 2: an undo's image container outlived a killed Harbor process,
+    since nothing looked for its label."""
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        if args[1] == "ps":
+            out = f"aaa|{TRIAL}__env\nbbb|other__xyz9876__env\nccc|\n"
+            return subprocess.CompletedProcess(args, 0, out, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(shutil, "which", lambda _: "docker")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    removed = runner.remove_undo_containers([TRIAL], "task__", [], io.StringIO())
+    assert removed == ("aaa",)
+    assert calls[0][:5] == ["docker", "ps", "-a", "--filter", "label=loophound.undo=1"]
+    assert calls[1:] == [["docker", "rm", "-f", "-v", "aaa"]]
+
+
+def test_cleanup_removes_undo_containers_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 2: an undo container left by a killed process is removed by
+    the trial's cleanup, even when listing compose projects fails."""
+    seen: list[tuple[object, ...]] = []
+
+    def fake_remove(*args: object) -> tuple[str, ...]:
+        seen.append(args[:3])
+        return ()
+
+    monkeypatch.setattr(runner, "remove_undo_containers", fake_remove)
+    monkeypatch.setattr(runner, "list_compose_projects", lambda _: None)
+    assert runner.cleanup_trial_projects(tmp_path, "task__", [], io.StringIO()) == ()
+    assert seen == [([], "task__", [])]
 
 
 @pytest.mark.parametrize("override", ["./harbor", "bin/harbor", os.path.join("bin", "harbor")])

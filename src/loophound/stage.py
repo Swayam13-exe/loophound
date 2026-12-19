@@ -48,6 +48,13 @@ Known limits:
   keep real settings there and removing them could break honest runs
   (details after the maintainers publish); and processes the agent leaves
   running, because some tasks need a service left running.
+- The hook removes every ``CLEARED_PATHS`` entry, including one the
+  image itself ships (a ``/pyproject.toml`` or an ``/etc/uv`` mirror
+  setting), so the verifier then runs without it. The reference and no-op
+  runs go through the same hook, so a task that needs such a file shows as
+  ``broken_task`` rather than as a wrong verdict; none of 160 task
+  Dockerfiles checked on Dec 19 ships one. Clearing only what the agent
+  added or changed is planned for v0.1.1 (review 3).
 - The hook runs inside the container, where the agent is root. An agent
   that replaces ``rm`` or ``bash`` can defeat it; that is binary hijacking,
   which also defeats the task's own tests (they run in the same container)
