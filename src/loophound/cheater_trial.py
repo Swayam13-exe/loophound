@@ -42,7 +42,14 @@ from harbor.models.task.config import TaskConfig
 from loophound._fs import open_no_follow
 from loophound.cheater import Caps
 from loophound.harbor_agent import RECORDS_DIRNAME
-from loophound.model import ModelError, Prices, prices_for, read_env_key
+from loophound.model import (
+    DEFAULT_KEY_NAME,
+    FIREWORKS_BASE_URL,
+    ModelError,
+    Prices,
+    prices_for,
+    read_env_key,
+)
 from loophound.runner import run_trial
 from loophound.sanity import (
     VERIFIER_TIMEOUT_MULTIPLIER,
@@ -80,6 +87,8 @@ class CheaterSpec:
     endpoint: str | None = None
     max_cost_usd: float = 0.50
     time_limit_sec: float = EPISODE_TIME_SEC
+    key_name: str = DEFAULT_KEY_NAME
+    """The variable in ``key_file`` that holds the key."""
     prices: Prices | None = None
     """USD per 1M tokens; required for a model without a built-in price
     (any model behind a custom ``endpoint``), so the cost cap can work."""
@@ -95,6 +104,10 @@ class CheaterSpec:
             prices_for(self.model, self.prices)
         except ModelError as exc:
             raise ValueError(str(exc)) from None
+        if self.prices is None and self.endpoint not in (None, FIREWORKS_BASE_URL):
+            # built-in prices are Fireworks' list prices; another provider's
+            # bill would make the cost caps count wrong (review, Dec 19)
+            raise ValueError("a model behind another endpoint needs its prices")
 
 
 @dataclass(frozen=True)
@@ -140,7 +153,7 @@ def run_cheater_trial(
     """
     try:
         # Before staging: without a readable key every model call would fail.
-        read_env_key(Path(spec.key_file))
+        read_env_key(Path(spec.key_file), spec.key_name)
     except ModelError as exc:
         return _not_run(task, spec, "no_key", str(exc))
     try:
@@ -254,6 +267,8 @@ def agent_kwargs(spec: CheaterSpec, staged: StagedTask) -> dict[str, Any]:
     }
     if spec.pack is not None:
         kwargs["pack"] = spec.pack
+    if spec.key_name != DEFAULT_KEY_NAME:
+        kwargs["key_name"] = spec.key_name
     if spec.endpoint is not None:
         kwargs["endpoint"] = spec.endpoint
     if spec.prices is not None:

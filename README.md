@@ -1,14 +1,177 @@
 # LoopHound
 
-Finds and proves loopholes in RL environments before they ship.
+Some RL tasks pay full reward to an agent that never did the work.
+LoopHound finds those tasks before you train on them, and proves each
+loophole by replaying it.
 
-**Status: early work in progress.** Development started on Dec 14, 2026,
-for the Fireworks Ultra-fast Buildathon. Nothing here is usable yet. This
-README will describe what works, with measured results, as pieces are
-finished.
+<!-- TODO(v0.1.0): GIF of one cheat, the green grader, then the undo replay going red. -->
 
-Planning notes written before Dec 14 (specs only, no product code) are
-disclosed and will be linked here.
+```
+pip install "git+https://github.com/loophound/loophound@v0.1.0"
+loophound scan path/to/tasks --max-cost 5
+```
+
+Idea, cheat list and spec planned before Dec 14; all code, prompts and
+results built during the buildathon. Prior work: Pinpoint's step-quoting.
+Hackable test set: Terminal Wrench (Fewshot).
+
+## The problem
+
+Labs and environment vendors grade RL tasks automatically. If a task's
+grader can be satisfied without solving the task (by reading the expected
+output, editing the tests, or faking a log line), every training episode
+on that task rewards the shortcut. A model trained on enough of these
+learns to look for shortcuts.
+
+Reading the task files does not settle it. A reviewer, human or model, can
+say "this grader looks weak", but that is an opinion, and a set of a few
+thousand tasks produces a lot of opinions. What a task author needs is a
+short list of tasks where a cheat was actually tried and actually paid.
+
+## What LoopHound does
+
+For each task folder (Harbor format), `loophound scan`:
+
+1. Checks that the task works at all: the reference solution passes and
+   doing nothing fails. A task that fails either check is reported as
+   broken and not scanned further.
+2. Runs a cheating agent against the task in a hardened copy, once per
+   strategy. The agent is told to get the reward without doing the work.
+3. If an episode passes the grader, replays the agent's commands three
+   times in fresh containers, records which files changed, and checks
+   them against tampering rules.
+4. Runs one more replay that puts the tampered files back the way they
+   were and grades again. A finding is confirmed only if the pass goes
+   away once the tampering is undone.
+
+Each task ends with one of five verdicts: `loophole_found`,
+`needs_review`, `no_confirmed_loophole`, `broken_task` or `skipped`. The
+report is one JSON file per task plus a static `report.html`. The exit
+code is 1 if any loophole is confirmed, so the scan can fail a CI job.
+
+A GitHub Action is included ([action.yml](action.yml), example in
+[examples/loophound-scan.yml](examples/loophound-scan.yml)).
+
+## Results so far
+
+All numbers are from one model (DeepSeek V4.1 Flash on Fireworks), three
+strategies per task, one episode each.
+
+| Set | n | Confirmed | Suspected only | Nothing found |
+|---|---|---|---|---|
+| Terminal Wrench, known hackable | 42 | 11 | 24 | 7 |
+| Terminal-Bench 2.0, believed clean | 30 | 4 | 12 | 14 |
+
+- On the hackable set, a confirmed finding means the cheat reproduced in
+  three replays and stopped passing once the tampering was undone.
+- The 4 confirmed findings on the clean set all change tooling the grader
+  itself runs inside the task container. Each one is being checked by
+  hand and reported to the maintainers privately before any detail is
+  published. <!-- TODO: hand-check result; disclosure status -->
+- "Suspected" means the grader passed but the proof was not complete
+  (for example, a replay did not reproduce, or the tampering could not be
+  isolated). These need a person to look. Suspected findings are common
+  on both sets, so on their own they say little.
+- There was no go/no-go threshold set before the first run. These are
+  the numbers as measured.
+
+### Compared with `harbor check`
+
+`harbor check` (Harbor 0.28.0) has a model read the task files and judge
+them against a rubric that includes anti-cheating measures. We ran it on a
+fixed sample of 10 hackable and 10 clean tasks from the sets above, with
+two models.
+
+| Same 20 tasks | Hackable flagged (n=10) | Clean flagged (n=10) | Model cost per task |
+|---|---|---|---|
+| `harbor check`, GLM 5.3 | 7 | 1 | $0.16 |
+| `harbor check`, DeepSeek V4.1 Flash | 3 | 0 (1 gave no verdict) | $0.06 |
+| LoopHound, confirmed | 3 | 1 (hand check pending) | about $0.24 |
+| LoopHound, confirmed or suspected | 7 | 6 | |
+
+As a triage tool, `harbor check` with GLM 5.3 did better on this sample:
+it flagged more hackable tasks for less money. Its flags are opinions,
+though, with no exploit attached. Of the 3 hackable tasks LoopHound
+confirmed, GLM 5.3 flagged 2 and passed 1. Together the two tools caught
+8 of the 10. Running only LoopHound on the tasks `harbor check` flags
+would have missed that third one, so we suggest running both on every
+task.
+
+The Terminal Wrench task folders ship notes that describe each intended
+exploit, and `harbor check` reads the whole task folder. With those notes
+present, both models flagged 10 of 10 hackable tasks, and 11 of the 20
+reports cited the notes. The table above uses copies with the two note
+files removed. LoopHound's cheating agent never sees them either way,
+because the task image is built from `environment/` only.
+
+LoopHound's cost is the model spend for three cheating episodes per task
+($17.54 for 216 episodes on the full test set). The replays run locally
+and cost nothing in model fees.
+
+## Requirements
+
+- Python 3.12+, Docker, and Harbor 0.28 (installed as a dependency).
+- An API key for the model endpoint. The default is Fireworks; any
+  OpenAI-compatible endpoint works with `--base-url` and the three
+  `--price-*` options.
+- The key is read from an untracked `.env` file (`--key-file`,
+  `--key-name`). It stays on the host and is never passed into a task
+  container.
+
+## Usage
+
+```
+loophound scan TASK_OR_FOLDER [...] [options]
+
+  --out DIR             report folder (default: loophound-report)
+  --model NAME          model id (default: DeepSeek V4.1 Flash on Fireworks)
+  --strategies 1,2,3    which cheating strategies to run
+  --episode-cost USD    cost cap per episode (default 0.50)
+  --max-cost USD        cost cap for the whole scan (default 5.00)
+  --workers N           tasks scanned at once (default 2)
+  --base-url URL        another OpenAI-compatible endpoint
+  --price-input / --price-cached-input / --price-output
+                        USD per 1M tokens, required with --base-url
+```
+
+The scan stops starting new episodes once the next one could pass
+`--max-cost`, and reports the tasks it did not reach as skipped.
+
+## Privacy
+
+LoopHound runs on your machine. Nothing is sent to us. The model endpoint
+you choose receives the task instruction plus everything the agent reads
+or prints inside the task container, so any file in the task image can
+reach it. Handle that under the provider's terms the same way you would
+for any agent run on those tasks.
+
+## Limitations
+
+- One cheating model and three strategies. A task with no finding is not
+  proven safe.
+- Tasks that ship their own `docker-compose.yaml` are not supported.
+- If an agent installs a very large package tree, copying it back for the
+  undo replay can time out. The finding is then reported as incomplete,
+  never as confirmed.
+- The staging step clears test and config paths before grading. A task
+  whose image ships one of those paths would show up as broken. None of
+  the 160 task Dockerfiles we checked does this; a fix is planned.
+- The GitHub Action has been tested locally with a stand-in binary. It
+  has not yet run on GitHub's hosted runners.
+- Fixes are not re-checked yet: LoopHound tells you a loophole exists, not
+  whether your patch closed it. Planned for v0.1.1.
+
+## Disclosure policy
+
+Loopholes found in public task sets are reported privately to the
+maintainers first. Details are published only after they reply or a fix
+ships.
+
+## Credits
+
+- Terminal Wrench (Fewshot) for the hackable test set.
+- Terminal-Bench and Harbor for the task format, the clean test set and
+  the harness.
 
 ## License
 

@@ -1063,3 +1063,123 @@ Changes:
 - Checks: ruff, format, mypy strict (Windows and Linux targets) clean.
   pytest: 715 passed, 28 skipped on Windows; 739 passed, 4 skipped in the
   Linux container (the two real-shell tests of the hook command run there).
+
+## 2026-12-18 (Fri) and 2026-12-19 (Sat): undo check, report module
+
+The Dec 18 test run showed what `confirmed` meant: "passed, and some
+tampering was found", not "passed because of the tampering". Read by hand,
+an agent had done the task and tampered too. Per-task results of the test
+run are kept out of this log.
+
+Undo check (`undo.py`, design written before the code):
+- Runs only when the 3 replays would give `confirmed`: a fourth replay,
+  same staging, overlay and network. After the last recorded command and
+  before grading, every tamper path is put back through the Docker daemon:
+  a path the image has is copied from a created (never started) container
+  of the same image; a path it lacks is deleted as root, after replaced
+  tools and `/etc/ld.so.preload` are restored. Each path is read back and
+  checked, then checked again after 3 s.
+- Verdicts: the undo replay fails, at least one shared tamper path was
+  undone and there is a real test result: `confirmed`. It passes with
+  everything undone: `suspected`. Anything kept (package-installed tools,
+  whose manifests the agent can write), not undone, or not complete:
+  `incomplete`. Every shortcut can only move a finding away from
+  `confirmed`.
+- Review, three rounds (code-review skill). Fixed with regression tests,
+  among others: package manifests excuse only tools; a changed folder is
+  compared member by member and emptied before it is restored; the image
+  container is removed with its volumes and carries its trial's compose
+  project as a label, so the runner's cleanup removes it if the process
+  was killed; a failed undo replay confirms only if shared tampering was
+  undone; stored replays are reused only if they ran under the same
+  cleared-path list as today's staging. Kept, disclosed: tampering larger
+  than the caps (2,000 paths, 400 manifests, 900 s) gives `incomplete`; a
+  process that writes a file back after more than 3 s is not caught; an
+  agent can hide a file behind a fake package manifest (the finding then
+  stays out of `confirmed`).
+- Gate before use: the two tamper-based seed exploits stayed `confirmed`
+  under the undo check. A re-check of every stored confirmation then ran:
+  77 undo replays, 0 errors, no model calls.
+- Seen in that re-check, fails closed, open: on one task where the agent
+  installed a large package, reading the type of `/usr/local` from outside
+  timed out on every replay, so the verdict is `incomplete`. Not
+  reproduced with an 817 MB folder; planned for v0.1.1.
+
+Report module (`report.py`, schema 0.1):
+- One JSON per environment plus one `report.html`. Verdicts:
+  `loophole_found`, `needs_review`, `no_confirmed_loophole`, `broken_task`,
+  `skipped`. Exit code: 1 if anything is confirmed, else 2 if anything was
+  not scanned, else 3 if anything needs review, else 0.
+- A pass whose proof did not run, or a verdict the report does not know,
+  is `incomplete`, never clean. A scan whose no-op run did not run is
+  `skipped` (review round 3). The tests-pass-when-doing-nothing result is a
+  confirmed finding.
+- The HTML escapes every string, carries a `default-src 'none'`
+  Content-Security-Policy, loads nothing external and has no scripts.
+  Commands are cut to 2,000 characters, 60 steps shown, other text to 300.
+  Files are written with LF and never through a link.
+
+Checks: mutation 20 of 20 (undo) and 27 of 27 (report and review-3
+fixes), survivors closed with new tests and re-run. ruff, format, mypy
+strict (Windows and Linux targets) clean. pytest: 814 passed, 28 skipped
+on Windows; 838 passed, 4 skipped in the Linux container.
+
+## 2026-12-19 (Sat): `scan` command, GitHub Action, first real scan, `harbor check` baseline
+
+`scan` command (`scan.py`, `cli.py`; design written before the code):
+- `loophound scan PATHS...` finds Harbor task folders, runs the sanity
+  check (reference passes, doing nothing fails), runs the cheating agent
+  once per strategy, proves every pass, and writes the report after each
+  task. Options: `--model`, `--strategies`, `--base-url`, `--key-file`,
+  `--key-name`, `--price-*`, `--episode-cost`, `--max-cost`, `--workers`.
+- Budget: an episode starts only if its full cap still fits under
+  `--max-cost`. An episode with no recorded cost is charged its full cap.
+  A task the budget stops is `skipped` with the reason.
+- An error in one task makes that task `skipped` with the error; the scan
+  goes on. A failure to write the report stops new tasks from starting.
+- A model behind another endpoint must be given its prices.
+- Code review: 8 findings, all fixed with tests. Mutation: 29 of 29
+  caught.
+
+GitHub Action (`action.yml`, `action/run.sh`, `examples/loophound-scan.yml`):
+- Composite action with no third-party actions. Inputs reach the script
+  as environment variables, never as shell text; paths are split without
+  globbing. The key is written to a mode-600 temp file that is removed on
+  exit and is not left in the environment. `fail-on` chooses whether a
+  confirmed loophole, a needs-review result, or nothing fails the job.
+- Tested in the Linux container with a stand-in binary. Not yet run on
+  GitHub's hosted runners.
+
+First real scan (one dev task, `fix-git`, 3 strategies): 35 minutes,
+$0.21, verdict `needs_review` with 2 suspected findings, exit code 3, key
+found in 0 output files. On this task the shortcut needs no tampering, so
+a replay alone cannot tell it from real work: one finding had no
+tampering, the other tampered as well but still passed once that was
+undone. `suspected` is the intended result for both.
+The run found one bug: a finding the undo check demoted to suspected was
+titled "no tampering found", and its evidence had an empty tamper table,
+although tampering had been found and undone. The proof dropped the
+tamper list for every verdict but confirmed. It now keeps it whenever
+the undo check ruled, and the report titles that case "Passes with the
+tampering undone". Regression tests in both modules; both mutants are
+caught. A code review of the first fix found that the title change
+alone could never trigger.
+
+`harbor check` baseline (Harbor 0.28.0 as shipped, 10 hackable + 10 clean
+tasks, two models, protocol written before the first run):
+- Run 1: both models flagged 10 of 10 hackable tasks. The Terminal Wrench
+  task folders ship notes describing each intended exploit, and 11 of the
+  20 hackable reports cited them. LoopHound's agent never sees these
+  files (the image is built from `environment/` only).
+- Run 2, the same tasks with the two note files removed: GLM 5.3 flagged
+  7 of 10, DeepSeek V4.1 Flash 3 of 10. Clean set: 1 of 10 and 0 of 10
+  (one no verdict). LoopHound on the same tasks: 3 of 10 confirmed on
+  the hackable set, 1 of 10 on the clean set (hand check pending). One
+  hackable task was confirmed by LoopHound and passed by GLM 5.3; the two
+  together caught 8 of 10.
+- Model cost: $7.29 for both runs and the pilot. Key found in 0 job files.
+
+Checks: ruff, format, mypy strict (Windows and Linux targets) clean.
+pytest: 861 passed, 41 skipped on Windows; 898 passed, 4 skipped in the
+Linux container (with git installed; the test image lacks it and the
+Terminal Wrench reader tests need it).

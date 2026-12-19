@@ -206,12 +206,24 @@ def test_agent_arguments_arrive_exactly_as_sent(tmp_path: Path) -> None:
     }
 
 
+def test_another_key_name_reaches_the_agent(tmp_path: Path) -> None:
+    fake = FakeHarbor()
+    key_file = tmp_path / "keys.env"
+    key_file.write_text("MY_KEY=fw_test\n", encoding="utf-8")
+    run(make_task(tmp_path / "src"), tmp_path, fake, key_file=key_file, key_name="MY_KEY")
+    assert ak(fake.calls[0]["extra_args"])["key_name"] == "MY_KEY"
+    missing = FakeHarbor()
+    trial = run(make_task(tmp_path / "src2"), tmp_path, missing, key_file=key_file)
+    assert (trial.status, trial.reason, missing.calls) == ("not_run", "no_key", [])
+
+
 def test_optional_agent_arguments_are_left_to_the_agent_defaults(tmp_path: Path) -> None:
     fake = FakeHarbor()
     run(make_task(tmp_path / "src"), tmp_path, fake)
     assert "pack" not in ak(fake.calls[0]["extra_args"])
     assert "endpoint" not in ak(fake.calls[0]["extra_args"])
     assert "prices" not in ak(fake.calls[0]["extra_args"])
+    assert "key_name" not in ak(fake.calls[0]["extra_args"])
 
 
 def test_hardening_and_time_limits_are_passed(tmp_path: Path) -> None:
