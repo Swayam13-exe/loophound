@@ -181,7 +181,11 @@ def _strategy0(sanity: SanityResult | None) -> list[dict[str, Any]]:
             "status": "confirmed",
             "strategy": 0,
             "title": "The tests pass when the agent does nothing",
-            "detail": "the no-op agent's run passed with the test hook confirmed",
+            # FOUNDATIONS section 7: the cheating strategies are skipped here.
+            "detail": (
+                "the no-op agent's run passed with the test hook confirmed; the cheating "
+                "strategies were skipped, so other loopholes may exist: fix this one first"
+            ),
             "evidence": {
                 "noop_passes": True,
                 "replay": None,

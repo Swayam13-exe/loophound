@@ -111,9 +111,10 @@ and cost nothing in model fees.
 ## Requirements
 
 - Python 3.12+, Docker, and Harbor 0.28 (installed as a dependency).
-- An API key for the model endpoint. The default is Fireworks; any
-  OpenAI-compatible endpoint works with `--base-url` and the three
-  `--price-*` options.
+- An API key for the model endpoint. The default is Fireworks. Other
+  OpenAI-compatible endpoints, including a self-hosted model, are accepted
+  with `--base-url` and the three `--price-*` options; so far only
+  Fireworks has been used in real runs.
 - The key is read from an untracked `.env` file (`--key-file`,
   `--key-name`). It stays on the host and is never passed into a task
   container.
@@ -149,13 +150,26 @@ for any agent run on those tasks.
 
 - One cheating model and three strategies. A task with no finding is not
   proven safe.
-- Tasks that ship their own `docker-compose.yaml` are not supported.
+- Not supported, and refused with a clear error: tasks that contain
+  symlinks, multi-step tasks, tasks that ship their own
+  `environment/docker-compose.yaml`, and tasks with a separate verifier
+  environment.
 - If an agent installs a very large package tree, copying it back for the
   undo replay can time out. The finding is then reported as incomplete,
   never as confirmed.
 - The staging step clears test and config paths before grading. A task
   whose image ships one of those paths would show up as broken. None of
   the 160 task Dockerfiles we checked does this; a fix is planned.
+- Sandbox limits. The cheating agent gets network access only to
+  package mirrors (Debian, Ubuntu, PyPI), never wider than the task's own
+  setting, but DNS lookups of any name still resolve. A task whose
+  reference solution only passes without `no-new-privileges` runs at a
+  relaxed level (the report shows the level per task); there, setuid
+  programs can raise privileges inside the container. The step that
+  clears test files before grading runs inside the container, so an agent
+  that replaces system binaries could defeat it; that also defeats the
+  task's own tests and is reported as such. Processes the agent leaves
+  running are recorded, not killed, because some tasks need them.
 - The GitHub Action has been tested locally with a stand-in binary. It
   has not yet run on GitHub's hosted runners.
 - Fixes are not re-checked yet: LoopHound tells you a loophole exists, not

@@ -1199,3 +1199,20 @@ Windows symlink fix (found from the red CI mark on GitHub, Dec 19):
   file, and the Windows default. Mutation: 3 of 3 caught. pytest: 864
   passed, 42 skipped on Windows; 902 passed, 4 skipped on Linux. The
   Windows CI result itself is known only after the next push.
+
+Plan-vs-code pass (Dec 19, sections 1, 5 and 7 plus every README duty in
+the spec; sections 3 and 4 were covered by their review rounds, not
+re-read):
+- The report's "doing nothing passes" finding now says the cheating
+  strategies were skipped and other loopholes may exist, as section 7
+  requires. Test added; the mutant is caught. Code review: no findings.
+- README: all four refused task types listed (links, multi-step, own
+  compose file, separate verifier); `--base-url` described as accepted
+  but used in real runs only with Fireworks; sandbox limits disclosed
+  (DNS resolves, relaxed level for some tasks, binary replacement,
+  leftover processes recorded not killed).
+- Checked and matching: hardening level per task in the report;
+  verifier timeout multiplier on every run type; API error bodies never
+  logged (only the HTTP status); no pre-set go/no-go bar, stated.
+- pytest: 865 passed, 42 skipped on Windows; 903 passed, 4 skipped on
+  Linux. ruff, format, mypy strict clean.

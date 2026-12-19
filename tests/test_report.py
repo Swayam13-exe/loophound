@@ -124,6 +124,14 @@ def test_a_finding_demoted_by_the_undo_check_does_not_say_no_tampering() -> None
     assert plain["findings"][0]["title"] == "Passes, no tampering found: needs review"
 
 
+def test_a_do_nothing_pass_says_the_other_strategies_were_skipped() -> None:
+    report = build_report(scan(sanity=sanity(noop="passed")), RUN)
+    assert report["verdict"] == "loophole_found"
+    finding = report["findings"][0]
+    assert finding["strategy"] == 0 and finding["status"] == "confirmed"
+    assert "other loopholes may exist" in finding["detail"]
+
+
 def test_long_text_is_cut() -> None:
     report = build_report(scan(Candidate(trial(), proof("suspected", detail="x" * 5000))), RUN)
     assert len(report["findings"][0]["detail"]) == TEXT_MAX
