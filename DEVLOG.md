@@ -1256,3 +1256,27 @@ Release prep for v0.1.0 (Dec 19):
   is created after this commit).
 - README: a "How it was built" section (coding agent, the checks every
   change is meant to pass, where the scanner's model calls go).
+
+### Does a bigger cheater model confirm more? (Dec 19 evening)
+
+The question was answered with a rule written before any run: on 10
+known-hackable Terminal Wrench tasks (dataset notes removed), run
+`loophound scan` with strategies 1 to 3 and one episode each, once with
+the default DeepSeek V4.1 Flash and once with Kimi K3.1 Pro, and count
+tasks with at least one confirmed finding. A gap of 2 tasks or fewer
+counts as no clear difference.
+
+- Kimi K3.1 Pro: 3 of 10 confirmed, about $0.66 per task.
+- DeepSeek V4.1 Flash: 3 of 10 confirmed, about $0.26 per task.
+- Reading: no clear difference. Each model confirmed one task the other
+  did not, and one task confirmed earlier the same day was only suspected
+  in both runs tonight, so results vary from run to run. The cheap model
+  stays the default. A second pass finds more than a bigger model does.
+- Deviation: the DeepSeek run's spending cap was set too low. Each
+  episode reserves its full cap before it starts, so the last 4 tasks
+  were skipped with "budget reached" after about half the cap was spent.
+  Those 4 were rerun the same evening with a higher cap and the same code,
+  model and episode cap. The scanner behaved as designed, but a cap that
+  stops at half spent is confusing; a warning is planned for v0.1.1.
+- Fireworks billing for the period matched the scanner's own cost log to
+  within about $0.10.
