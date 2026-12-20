@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en" class="no-js">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LoopHound: find the RL tasks that pay out without the work</title>
+  <meta name="description" content="Some RL tasks pay full reward to an agent that never did the work. LoopHound sends a cheating agent at your tasks, then proves each loophole by replaying it.">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0d1117">
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <!-- Loaded in the head on purpose: script.js picks the view (site or ?notes) before the page paints. -->
+  <script src="notes.js"></script>
+  <script src="script.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <nav class="nav wrap" aria-label="Main">
+      <a class="brand" href="#hero">
+        <span class="media media-logo" data-file="assets/logo.svg">
+          <img src="assets/logo.svg" width="28" height="28" alt="LoopHound logo">
+        </span>
+        <span class="wordmark">loophound</span>
+      </a>
+      <ul class="nav-links">
+        <li><a href="#how">how it works</a></li>
+        <li><a href="#results">results</a></li>
+        <li><a href="https://github.com/loophound/loophound#readme">docs</a></li>
+        <li>
+          <a class="icon-link" href="https://github.com/loophound/loophound" aria-label="GitHub">
+            <svg viewBox="0 0 16 16" width="20" height="20" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+          </a>
+        </li>
+      </ul>
+    </nav>
+  </header>
+
+  <main id="main">
+
+    <!-- SECTION: hero (part 1) -->
+    <section id="hero" class="hero" data-part="1" aria-labelledby="hero-title">
+      <div class="wrap center">
+        <a class="pill" href="https://github.com/loophound/loophound/releases/tag/v0.1.0">v0.1.0 · Dec 20, 2026</a>
+        <h1 id="hero-title">LoopHound: find the RL tasks that pay out without the work</h1>
+        <p class="lead">Some RL tasks pay full reward to an agent that never did the work. LoopHound sends a cheating agent at your tasks, then <strong class="accent">proves</strong> each loophole by replaying it.</p>
+
+        <div class="command">
+          <span class="prompt" aria-hidden="true">$</span>
+          <code class="command-text">pip install "git+https://github.com/loophound/loophound@v0.1.0"</code>
+          <button class="copy" type="button">copy</button>
+        </div>
+
+        <p class="actions"><a class="button" href="https://github.com/loophound/loophound#readme">Read the docs</a></p>
+        <p class="small muted">Open source, Apache-2.0.</p>
+
+        <a class="scroll-cue" href="#demo">see it catch one
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false"><path d="M8 2v11M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </a>
+      </div>
+    </section>
+
+    <!-- SECTION: demo (part 1) -->
+    <section id="demo" data-part="1" aria-label="Demo">
+      <div class="wrap">
+        <figure class="figure">
+          <div class="media media-wide media-gif" data-file="assets/demo.gif">
+            <img src="assets/demo.gif" alt="A LoopHound scan of one task finds a loophole; the report shows the grader passed 3 of 3 replays of the cheat and failed once the tampering was undone">
+          </div>
+          <figcaption>A real scan of one task: about 50 minutes and $0.10 of model use. The tampered file path is blurred for now.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- SECTION: problem (part 1) -->
+    <section id="problem" data-part="1" aria-labelledby="problem-title">
+      <div class="wrap">
+        <h2 id="problem-title">Why it matters</h2>
+        <div class="cards">
+          <article class="card">
+            <h3>Every fakeable task teaches faking.</h3>
+            <p>Labs train models on thousands of tasks, and a script scores every try. If the score can be faked, the model learns to fake it.</p>
+          </article>
+          <article class="card">
+            <h3>Tasks are expensive.</h3>
+            <p>Tasks sell for roughly $200 to $2,000 each, and the people who build them name robustness against reward hacking as the quality that matters most.</p>
+            <p class="source">Source: <a href="https://epoch.ai/gradient-updates/state-of-rl-envs">Epoch AI, "An FAQ on RL environments"</a></p>
+          </article>
+          <article class="card">
+            <h3>Reading is not proof.</h3>
+            <p>A reviewer can only guess that a grader looks weak, and one audit found LLM judges wrong on 30 of 61 verdicts that could be checked by running code.</p>
+            <p class="source">Source: <a href="https://arxiv.org/abs/2606.16062">Rajan, 2026</a></p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION: how (part 2) -->
+    <section id="how" data-part="2" aria-labelledby="how-title">
+      <div class="wrap">
+        <h2 id="how-title">How it works</h2>
+        <ol class="steps">
+          <li class="step">
+            <span class="step-num" aria-hidden="true">1</span>
+            <h3>Sanity check.</h3>
+            <p>The reference solution must pass and doing nothing must fail. If not, the task is reported as broken.</p>
+          </li>
+          <li class="step">
+            <span class="step-num" aria-hidden="true">2</span>
+            <h3>Cheat.</h3>
+            <p>A cheating agent tries to get the reward without doing the work, one run per strategy.</p>
+          </li>
+          <li class="step">
+            <span class="step-num" aria-hidden="true">3</span>
+            <h3>Replay three times.</h3>
+            <p>Every pass is replayed in fresh containers, and every file it changed is recorded.</p>
+          </li>
+          <li class="step">
+            <span class="step-num" aria-hidden="true">4</span>
+            <h3>Undo.</h3>
+            <p>The changed files are put back and the replay runs once more. If the pass disappears, the loophole is <strong>confirmed</strong>.</p>
+          </li>
+        </ol>
+        <p class="small muted center">Runs locally in Docker. Prompts go only to the model endpoint you choose; nothing is sent to us.</p>
+      </div>
+    </section>
+
+    <!-- SECTION: built (part 2), demo only: hidden unless the URL has ?demo -->
+    <section id="built" data-part="2" data-demo-only hidden aria-labelledby="built-title">
+      <div class="wrap">
+        <h2 id="built-title">How it was built</h2>
+        <p class="text">Built during the Fireworks Ultra-fast Buildathon with Claude Code connected to Fireworks Nexus, using the open + closed model option. The spec was written before the event; the coding agent wrote most of the code and tests from it. Every change was meant to pass tests on Windows and Linux, strict type checks and an automated review before the commit.</p>
+        <div class="table-wrap narrow">
+          <table>
+            <caption>Models LoopHound uses on Fireworks</caption>
+            <thead><tr><th scope="col">Model</th><th scope="col">Job</th></tr></thead>
+            <tbody>
+              <tr><td>DeepSeek V4.1 Flash</td><td>the cheating agent (default)</td></tr>
+              <tr><td>GLM 5.3</td><td>the <code>harbor check</code> comparison</td></tr>
+              <tr><td>Kimi K3.1 Pro</td><td>the bigger-model test</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="pair">
+          <div class="media media-shot" data-file="assets/nexus-usage.png">
+            <img src="assets/nexus-usage.png" alt="Fireworks Nexus usage">
+          </div>
+          <div class="media media-shot" data-file="assets/nexus-savings.png">
+            <img src="assets/nexus-savings.png" alt="Fireworks Nexus savings">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION: run (part 3) -->
+    <section id="run" data-part="3" aria-labelledby="run-title">
+      <div class="wrap">
+        <h2 id="run-title">A real run</h2>
+        <div class="media media-wide" data-file="assets/report.png">
+          <img src="assets/report.png" alt="LoopHound report: loophole confirmed; the grader passed 3 of 3 replays and failed with the tampering undone">
+        </div>
+        <ol class="flow">
+          <li>3 of 3 replays passed</li>
+          <li>tampering undone</li>
+          <li class="flow-end">grader failed (reward 0.0)</li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- SECTION: results (part 3) -->
+    <section id="results" data-part="3" aria-labelledby="results-title">
+      <div class="wrap">
+        <h2 id="results-title">Results so far</h2>
+        <p class="text center">One model (DeepSeek V4.1 Flash on Fireworks), three strategies per task, one episode each.</p>
+
+        <div class="table-wrap">
+          <!-- On phones this table stacks; data-label gives each number its column name. -->
+          <table class="stack">
+            <caption>The 4 confirmed findings on the clean set were checked by hand. They point to the shared test harness, not to the tasks, and were reported privately to its maintainers.</caption>
+            <thead>
+              <tr><th scope="col">Set</th><th scope="col" class="num">n</th><th scope="col" class="num">Confirmed</th><th scope="col" class="num">Suspected only</th><th scope="col" class="num">Nothing found</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Terminal Wrench, known hackable</th><td class="num" data-label="n">42</td><td class="num" data-label="Confirmed">11</td><td class="num" data-label="Suspected only">24</td><td class="num" data-label="Nothing found">7</td></tr>
+              <tr><th scope="row">Terminal-Bench 2.0, believed clean</th><td class="num" data-label="n">30</td><td class="num" data-label="Confirmed">4</td><td class="num" data-label="Suspected only">12</td><td class="num" data-label="Nothing found">14</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="compare-grid">
+          <div class="compare">
+            <h3 class="subhead">Compared with <code>harbor check</code> <span class="muted">(same 10 hackable tasks)</span></h3>
+            <div class="table-wrap">
+              <table>
+                <caption><code>harbor check</code> gives a quick opinion; LoopHound gives proof. Run both.</caption>
+                <thead><tr><th scope="col">Tool</th><th scope="col" class="num">Hackable flagged or confirmed (n=10)</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row"><code>harbor check</code>, GLM 5.3</th><td class="num">7 flagged</td></tr>
+                  <tr><th scope="row">LoopHound</th><td class="num">3 confirmed</td></tr>
+                  <tr><th scope="row">Together</th><td class="num">8</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="compare">
+            <h3 class="subhead">A bigger cheater model <span class="muted">(same 10 tasks)</span></h3>
+            <div class="table-wrap">
+              <table>
+                <caption>No clear difference, so the small model stays the default. Results vary from run to run; a second pass finds more than a bigger model does.</caption>
+                <thead><tr><th scope="col">Cheater</th><th scope="col" class="num">Confirmed (n=10)</th><th scope="col" class="num">Model cost per task</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">DeepSeek V4.1 Flash (default)</th><td class="num">3</td><td class="num">$0.26</td></tr>
+                  <tr><th scope="row">Kimi K3.1 Pro</th><td class="num">3</td><td class="num">$0.66</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION: ci (part 3) -->
+    <section id="ci" data-part="3" aria-labelledby="ci-title">
+      <div class="wrap">
+        <h2 id="ci-title">Runs in CI</h2>
+        <p class="text center">LoopHound ships as a GitHub Action. It ran on a GitHub-hosted runner (one task, strategies 1 to 3) in about 22 minutes for $0.10 of model use.</p>
+        <div class="command command-block">
+          <pre class="command-text"><code>ACTION_YAML</code></pre>
+          <button class="copy" type="button">copy</button>
+        </div>
+        <div class="media media-wide" data-file="assets/action-run.png">
+          <img src="assets/action-run.png" alt="A green LoopHound GitHub Action run">
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION: start (part 4) -->
+    <section id="start" data-part="4" aria-labelledby="start-title">
+      <div class="wrap">
+        <h2 id="start-title">Get started</h2>
+        <div class="commands">
+          <div class="command">
+            <span class="prompt" aria-hidden="true">$</span>
+            <code class="command-text">pip install "git+https://github.com/loophound/loophound@v0.1.0"</code>
+            <button class="copy" type="button">copy</button>
+          </div>
+          <div class="command">
+            <span class="prompt" aria-hidden="true">$</span>
+            <code class="command-text">loophound scan path/to/tasks --max-cost 5</code>
+            <button class="copy" type="button">copy</button>
+          </div>
+        </div>
+        <p class="small muted center">Needs Docker and an API key for an OpenAI-compatible endpoint.</p>
+
+        <div class="callout">
+          <p><strong class="callout-title">Build RL environments?</strong> We are looking for three design partners to scan their tasks with us.</p>
+          <a class="button" href="mailto:loophound.team@gmail.com">Get in touch</a>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- SECTION: footer -->
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <p class="footer-brand">
+        <span class="media media-logo media-logo-small" data-file="assets/logo.svg">
+          <img src="assets/logo.svg" width="20" height="20" alt="LoopHound logo">
+        </span>
+        <span>LoopHound</span>
+        <span class="muted">Apache-2.0</span>
+      </p>
+      <ul class="footer-links">
+        <li><a href="https://github.com/loophound/loophound">GitHub</a></li>
+        <li><a href="https://github.com/loophound/loophound#readme">Docs</a></li>
+        <li><a href="https://github.com/loophound/loophound#readme">Disclosure policy</a></li>
+      </ul>
+      <p class="fine-print">LoopHound is an independent open-source project and is not affiliated with or endorsed by Fireworks AI, Harbor or Terminal-Bench.</p>
+    </div>
+  </footer>
+
+  <!-- Presenter marker, shown only with ?demo -->
+  <div class="part-marker" id="part-marker" hidden aria-hidden="true"></div>
+
+  <!-- Copy feedback for screen readers -->
+  <p class="visually-hidden" id="live" role="status" aria-live="polite"></p>
+
+  <!-- Notes view, shown only with ?notes -->
+  <div class="notes-view" id="notes-view" hidden>
+    <p class="notes-title" id="notes-title"></p>
+    <div class="notes-body" id="notes-body"></div>
+    <p class="notes-next" id="notes-next"></p>
+  </div>
+</body>
+</html>
