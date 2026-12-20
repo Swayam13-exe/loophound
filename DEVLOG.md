@@ -1280,3 +1280,14 @@ counts as no clear difference.
   stops at half spent is confusing; a warning is planned for v0.1.1.
 - Fireworks billing for the period matched the scanner's own cost log to
   within about $0.10.
+
+### Harness finding details held back (Dec 20)
+
+The step-by-step details of the harness findings were removed from this
+log and from code comments in `stage.py` and `replay_agent.py` before the
+repository goes public again; they were reported privately to the Harbor
+maintainers on Dec 19 and are added back after the maintainers publish.
+The code that guards against them is unchanged. Only comments and this
+log changed (checked line by line in the diff): ruff, format and mypy
+strict clean; pytest 865 passed, 42 skipped on Windows. No code review
+was run, since no code changed.

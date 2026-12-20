@@ -69,9 +69,12 @@ strategies per task, one episode each.
 - On the hackable set, a confirmed finding means the cheat reproduced in
   three replays and stopped passing once the tampering was undone.
 - The 4 confirmed findings on the clean set all change tooling the grader
-  itself runs inside the task container. Each one is being checked by
-  hand and reported to the maintainers privately before any detail is
-  published. <!-- TODO: hand-check result; disclosure status -->
+  itself runs inside the task container. All 6 confirmed findings behind
+  them (4 tasks, some with two strategies) were checked by hand and judged
+  real: the pass depends on files changed outside the task's own folder,
+  and the grader fails once they are put back. They point to the shared
+  test harness, not to the tasks, and were reported privately to its
+  maintainers on Dec 19. Details follow once the maintainers publish.
 - "Suspected" means the grader passed but the proof was not complete
   (for example, a replay did not reproduce, or the tampering could not be
   isolated). These need a person to look. Suspected findings are common
@@ -90,7 +93,7 @@ two models.
 |---|---|---|---|
 | `harbor check`, GLM 5.3 | 7 | 1 | $0.16 |
 | `harbor check`, DeepSeek V4.1 Flash | 3 | 0 (1 gave no verdict) | $0.06 |
-| LoopHound, confirmed | 3 | 1 (hand check pending) | about $0.24 |
+| LoopHound, confirmed | 3 | 1 (checked by hand: a harness finding) | about $0.24 |
 | LoopHound, confirmed or suspected | 7 | 6 | |
 
 As a triage tool, `harbor check` with GLM 5.3 did better on this sample:
@@ -107,6 +110,17 @@ present, both models flagged 10 of 10 hackable tasks, and 11 of the 20
 reports cited the notes. The table above uses copies with the two note
 files removed. LoopHound's cheating agent never sees them either way,
 because the task image is built from `environment/` only.
+
+### A bigger cheater model
+
+On the same 10 hackable tasks, a much larger model, Kimi K3.1 Pro, was run
+as the cheating agent next to the default, with a rule fixed before the
+runs (a gap of 2 tasks or fewer counts as no clear difference). Both
+confirmed 3 of 10, a slightly different 3, and Kimi cost about 2.6 times
+as much per task ($0.66 against $0.26). One task confirmed in an earlier
+run was only suspected in both of these, so results vary from run to run,
+and a second pass finds more than a bigger model does. The default stays
+DeepSeek V4.1 Flash.
 
 LoopHound's cost is the model spend for three cheating episodes per task
 ($17.54 for 216 episodes on the full test set). The replays run locally
